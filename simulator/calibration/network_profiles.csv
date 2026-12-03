@@ -1,0 +1,13 @@
+profile_id,payload_bytes,transfer_seconds,split,source
+oci-h100-osu-gpu-rdma,1,0.00003268,fit,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,16,0.00003237,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,128,0.00003243,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,1024,0.00003269,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,4096,0.00003277,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,8192,0.00003311,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,16384,0.0000336,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,32768,0.00003615,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,65536,0.0000425,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,131072,0.00003999,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,262144,0.00004775,holdout,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads
+oci-h100-osu-gpu-rdma,524288,0.00006035,fit,https://blogs.oracle.com/cloud-infrastructure/zettascale-osu-nccl-benchmark-h100-ai-workloads

@@ -76,3 +76,35 @@ class ComputeProfile:
             or not self._contexts[0] <= context_length <= self._contexts[-1]
         )
         return ComputeEstimate(seconds, extrapolated)
+
+
+@dataclass(frozen=True)
+class TokenComputeProfile:
+    """Adapt a published total-token curve to the simulator's batch interface.
+
+    The wrapped grid uses a singleton batch axis and stores total tokens on
+    its context axis. Prefill flattens the batch into prompt tokens. Decode
+    uses one token per request, so the cached context has no effect.
+    """
+
+    phase: str
+    curve: ComputeProfile
+
+    def __post_init__(self) -> None:
+        if self.phase not in {"prefill", "decode"}:
+            raise ValueError("Token compute profiles require a prefill or decode phase")
+        if any(point.batch_size != 1 for point in self.curve.points):
+            raise ValueError("Token compute profiles require a singleton batch axis at 1")
+
+    @property
+    def source(self) -> str:
+        return self.curve.source
+
+    def estimate_tokens(self, tokens: int, layers: int) -> ComputeEstimate:
+        return self.curve.estimate(1, tokens, layers)
+
+    def estimate(self, batch_size: int, context_length: int, layers: int) -> ComputeEstimate:
+        if any(type(value) is not int or value < 1 for value in (batch_size, context_length)):
+            raise ValueError("Batch size and context length must be positive integers")
+        tokens = batch_size * context_length if self.phase == "prefill" else batch_size
+        return self.estimate_tokens(tokens, layers)

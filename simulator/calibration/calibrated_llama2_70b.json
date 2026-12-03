@@ -1,0 +1,112 @@
+{
+  "gpu_profiles": "gpu_profiles.csv",
+  "network_profiles": "network_profiles.csv",
+  "profile_model": "Llama-2-70B",
+  "precision": "unspecified",
+  "gpus": [
+    {
+      "id": "a100-1",
+      "gpu_type": "A100-40GB",
+      "memory_capacity_bytes": 40000000000,
+      "reserved_memory_bytes": 1000000000
+    },
+    {
+      "id": "a100-2",
+      "gpu_type": "A100-40GB",
+      "memory_capacity_bytes": 40000000000,
+      "reserved_memory_bytes": 1000000000
+    },
+    {
+      "id": "a100-3",
+      "gpu_type": "A100-40GB",
+      "memory_capacity_bytes": 40000000000,
+      "reserved_memory_bytes": 1000000000
+    },
+    {
+      "id": "a100-4",
+      "gpu_type": "A100-40GB",
+      "memory_capacity_bytes": 40000000000,
+      "reserved_memory_bytes": 1000000000
+    },
+    {
+      "id": "a100-5",
+      "gpu_type": "A100-40GB",
+      "memory_capacity_bytes": 40000000000,
+      "reserved_memory_bytes": 1000000000
+    },
+    {
+      "id": "a100-6",
+      "gpu_type": "A100-40GB",
+      "memory_capacity_bytes": 40000000000,
+      "reserved_memory_bytes": 1000000000
+    },
+    {
+      "id": "l4-1",
+      "gpu_type": "L4-24GB",
+      "memory_capacity_bytes": 24000000000,
+      "reserved_memory_bytes": 1000000000
+    },
+    {
+      "id": "l4-2",
+      "gpu_type": "L4-24GB",
+      "memory_capacity_bytes": 24000000000,
+      "reserved_memory_bytes": 1000000000
+    }
+  ],
+  "links": [
+    {
+      "source_gpu": "a100-1",
+      "destination_gpu": "a100-2",
+      "profile_id": "oci-h100-osu-gpu-rdma"
+    },
+    {
+      "source_gpu": "a100-2",
+      "destination_gpu": "a100-3",
+      "profile_id": "oci-h100-osu-gpu-rdma"
+    },
+    {
+      "source_gpu": "a100-3",
+      "destination_gpu": "a100-4",
+      "profile_id": "oci-h100-osu-gpu-rdma"
+    },
+    {
+      "source_gpu": "a100-4",
+      "destination_gpu": "a100-5",
+      "profile_id": "oci-h100-osu-gpu-rdma"
+    },
+    {
+      "source_gpu": "a100-5",
+      "destination_gpu": "a100-6",
+      "profile_id": "oci-h100-osu-gpu-rdma"
+    },
+    {
+      "source_gpu": "a100-6",
+      "destination_gpu": "l4-1",
+      "profile_id": "oci-h100-osu-gpu-rdma"
+    },
+    {
+      "source_gpu": "l4-1",
+      "destination_gpu": "l4-2",
+      "profile_id": "oci-h100-osu-gpu-rdma"
+    }
+  ],
+  "model": {
+    "num_layers": 80,
+    "total_parameters": 70000000000,
+    "hidden_dimension": 8192,
+    "num_attention_heads": 64,
+    "num_kv_heads": 8,
+    "head_dimension": 128,
+    "bytes_per_weight": 2,
+    "bytes_per_activation": 2,
+    "bytes_per_kv_element": 2
+  },
+  "workload": {
+    "prompt_length": 512,
+    "generation_length": 16,
+    "microbatch_size": 4,
+    "concurrent_microbatches": 3,
+    "total_requests": 32,
+    "random_seed": 1729
+  }
+}

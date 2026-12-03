@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 
-from .profiles import ComputeProfile, ProfilePoint
+from .profiles import ComputeProfile, ProfilePoint, TokenComputeProfile
 
 
 def _check_integer(name: str, value: int, minimum: int = 1) -> None:
@@ -17,8 +17,8 @@ class GPU:
     id: str
     gpu_type: str
     memory_capacity_bytes: int
-    prefill_profile: ComputeProfile
-    decode_profile: ComputeProfile
+    prefill_profile: ComputeProfile | TokenComputeProfile
+    decode_profile: ComputeProfile | TokenComputeProfile
     reserved_memory_bytes: int = 0
 
     def __post_init__(self):
