@@ -1,52 +1,10 @@
 """Deterministic placement baselines, measured by the same event simulator."""
 
-from heapq import heapify, heappop, heappush
 from typing import Iterator
 
 from ..config import Allocation, ModelConfig, Topology, Workload
-from ..costs import (
-    decode_activation_bytes,
-    decode_compute_time,
-    gpu_memory_bytes,
-    prefill_activation_bytes,
-    prefill_compute_time,
-)
 from ..pipeline import PipelineResult, ReplicaResult, simulate_pipeline, simulate_replicas
-
-
-def _layer_capacities(topology: Topology, model: ModelConfig, workload: Workload) -> dict[str, int]:
-    capacities = {}
-    for gpu in topology.gpus:
-        low, high = 0, model.num_layers
-        while low < high:
-            middle = (low + high + 1) // 2
-            if gpu_memory_bytes(gpu, model, workload, middle) <= gpu.memory_capacity_bytes:
-                low = middle
-            else:
-                high = middle - 1
-        capacities[gpu.id] = low
-    return capacities
-
-
-def _split_layers(
-    capacities: tuple[int, ...], per_layer_seconds: tuple[float, ...], total_layers: int
-) -> tuple[int, ...] | None:
-    """Assign at least one layer per GPU, minimizing maximum stage service."""
-    if min(capacities) == 0 or not len(capacities) <= total_layers <= sum(capacities):
-        return None
-    layers = [1] * len(capacities)
-    available = [
-        (2 * seconds, index)
-        for index, seconds in enumerate(per_layer_seconds)
-        if capacities[index] > 1
-    ]
-    heapify(available)
-    for _ in range(total_layers - len(capacities)):
-        _, index = heappop(available)
-        layers[index] += 1
-        if layers[index] < capacities[index]:
-            heappush(available, ((layers[index] + 1) * per_layer_seconds[index], index))
-    return tuple(layers)
+from ._placement import compute_service_seconds, layer_capacities, link_service_seconds, split_layers
 
 
 def _directed_paths(topology: Topology, gpu_ids: tuple[str, ...], limit: int) -> Iterator[tuple[str, ...]]:
@@ -63,7 +21,7 @@ def _directed_paths(topology: Topology, gpu_ids: tuple[str, ...], limit: int) ->
 
 def all_gpus_baseline(topology: Topology, model: ModelConfig, workload: Workload) -> PipelineResult | None:
     """Use the lexicographically first connected order and even layer counts."""
-    capacities = _layer_capacities(topology, model, workload)
+    capacities = layer_capacities(topology, model, workload)
     ids = tuple(sorted(capacities))
     if not ids or len(ids) > model.num_layers or not all(capacities.values()):
         return None
@@ -71,7 +29,7 @@ def all_gpus_baseline(topology: Topology, model: ModelConfig, workload: Workload
         return None
     for order in _directed_paths(topology, ids, len(ids)):
         if len(order) == len(ids):
-            layers = _split_layers(tuple(capacities[gpu] for gpu in order), (1.0,) * len(ids),
+            layers = split_layers(tuple(capacities[gpu] for gpu in order), (1.0,) * len(ids),
                                    model.num_layers)
             assert layers is not None
             return simulate_pipeline(Allocation(order, layers), topology, model, workload)
@@ -87,15 +45,12 @@ def compute_only_baseline(
     for feasibility. The score uses one representative microbatch, including
     all its prefill and decode compute.
     """
-    capacities = _layer_capacities(topology, model, workload)
+    capacities = layer_capacities(topology, model, workload)
     batch = min(workload.microbatch_size, workload.total_requests)
     service = {}
     for gpu in topology.gpus:
         if capacities[gpu.id]:
-            service[gpu.id] = prefill_compute_time(gpu, batch, workload.prompt_length, 1).seconds + sum(
-                decode_compute_time(gpu, batch, workload.prompt_length + token, 1).seconds
-                for token in range(1, workload.generation_length)
-            )
+            service[gpu.id] = compute_service_seconds(gpu, workload, batch)
     ranked = sorted(service, key=lambda gpu: (service[gpu], gpu))
     best = None
     best_score = None
@@ -104,7 +59,7 @@ def compute_only_baseline(
         if size > 1 and topology.link(order[-2], order[-1]) is None:
             break
         times = tuple(service[gpu] for gpu in order)
-        layers = _split_layers(tuple(capacities[gpu] for gpu in order), times, model.num_layers)
+        layers = split_layers(tuple(capacities[gpu] for gpu in order), times, model.num_layers)
         if layers is None:
             continue
         demands = tuple(seconds * count for seconds, count in zip(times, layers, strict=True))
@@ -126,14 +81,11 @@ def network_only_baseline(
     placements have no links to compare. Simple path enumeration is intended
     for small topologies.
     """
-    capacities = _layer_capacities(topology, model, workload)
+    capacities = layer_capacities(topology, model, workload)
     ids = tuple(sorted(gpu for gpu, capacity in capacities.items() if capacity))
     batch = min(workload.microbatch_size, workload.total_requests)
-    prefill = prefill_activation_bytes(model, batch, workload.prompt_length)
-    decode = decode_activation_bytes(model, batch)
     service = {
-        (link.source_gpu, link.destination_gpu): link.transfer_seconds(prefill)
-        + (workload.generation_length - 1) * link.transfer_seconds(decode)
+        (link.source_gpu, link.destination_gpu): link_service_seconds(link, model, workload, batch)
         for link in topology.links
     }
     best = fallback = None
@@ -149,7 +101,7 @@ def network_only_baseline(
         demand = max(service[pair] for pair in zip(order, order[1:]))
         score = (demand, -len(order), order)
         if best_score is None or score < best_score:
-            layers = _split_layers(caps, (1.0,) * len(order), model.num_layers)
+            layers = split_layers(caps, (1.0,) * len(order), model.num_layers)
             assert layers is not None
             best = Allocation(order, layers)
             best_score = score
