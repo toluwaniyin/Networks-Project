@@ -58,6 +58,26 @@ def test_optional_gpu_does_not_reduce_exact_optimum(scenario):
     )
 
 
+def test_required_gpu_search_partitions_the_unrestricted_search_space(scenario):
+    topology, model, workload = scenario
+    optional = "b"
+    # Slow the optional GPU and the link so its required placement loses.
+    topology = Topology((topology.gpu("a"), gpu(optional, 4)), (
+        NetworkLink("a", optional, 80, 10),
+    ))
+    required = exhaustive_search(topology, model, workload, required_gpu_ids=(optional,))
+    excluded = exhaustive_search(Topology((topology.gpu("a"),), ()), model, workload)
+    unrestricted = exhaustive_search(topology, model, workload)
+
+    assert required.completed and excluded.completed and unrestricted.completed
+    assert required.candidates_checked + excluded.candidates_checked == unrestricted.candidates_checked
+    assert optional in required.best_throughput.allocation.gpu_ids
+    assert required.best_throughput.output_tokens_per_second < excluded.best_throughput.output_tokens_per_second
+    assert unrestricted.best_throughput == excluded.best_throughput
+    with pytest.raises(ValueError, match="Required GPUs"):
+        exhaustive_search(topology, model, workload, required_gpu_ids=("absent",))
+
+
 def test_all_gpus_finds_directed_order_and_respects_memory(scenario):
     _, model, workload = scenario
     model = replace(model, num_layers=4, total_parameters=40)

@@ -25,10 +25,13 @@ def exhaustive_search(
     workload: Workload,
     *,
     search_budget: int | None = None,
+    required_gpu_ids: tuple[str, ...] = (),
 ) -> ExhaustiveResult:
     """Enumerate ordered subsets and positive layer partitions.
 
-    The budget counts all candidate placements, including infeasible ones.
+    An optional constraint restricts the search to placements containing all
+    required GPU IDs. The budget counts all candidates in that search space,
+    including infeasible ones.
     Minimum latency means mean request latency. Ties favor the other metric,
     then enumeration order. A truncated search reports best-so-far results.
     """
@@ -36,11 +39,17 @@ def exhaustive_search(
         raise ValueError("Search budget must be a nonnegative integer or None")
     started = perf_counter()
     ids = sorted(gpu.id for gpu in topology.gpus)
+    required = set(required_gpu_ids)
+    if not required.issubset(ids):
+        raise ValueError("Required GPUs must exist in the topology")
     best = fastest = None
     checked = feasible = 0
+    optional = [gpu for gpu in ids if gpu not in required]
 
-    for size in range(1, min(len(ids), model.num_layers) + 1):
-        for order in permutations(ids, size):
+    for size in range(max(1, len(required)), min(len(ids), model.num_layers) + 1):
+        subsets = (sorted((*required, *extra)) for extra in combinations(optional, size - len(required)))
+        orders = (order for subset in subsets for order in permutations(subset)) if required else permutations(ids, size)
+        for order in orders:
             for cuts in combinations(range(1, model.num_layers), size - 1):
                 if checked == search_budget:
                     return ExhaustiveResult(best, fastest, checked, feasible, False,
