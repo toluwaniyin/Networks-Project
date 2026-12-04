@@ -21,9 +21,14 @@ def metrics(result: PipelineResult | ReplicaResult | None, prefix: str) -> dict:
         f"{prefix}_gpu_ids": "|".join(gpu_ids) if gpu_ids else "",
         f"{prefix}_layer_counts": "|".join(map(str, layers)) if layers else "",
         f"{prefix}_output_tokens_per_second": result.output_tokens_per_second if result else None,
+        f"{prefix}_requests_per_second": result.requests_per_second if result else None,
+        f"{prefix}_makespan_seconds": result.makespan_seconds if result else None,
+        f"{prefix}_mean_latency_seconds": result.mean_request_latency_seconds if result else None,
         f"{prefix}_p95_seconds": result.p95_request_latency_seconds if result else None,
         f"{prefix}_mean_ttft_seconds": result.mean_time_to_first_token_seconds if result else None,
         f"{prefix}_mean_tpot_seconds": result.mean_time_per_output_token_seconds if result else None,
+        f"{prefix}_max_gpu_utilization": max(result.gpu_utilization.values()) if result else None,
+        f"{prefix}_max_link_utilization": max(result.link_utilization.values(), default=0) if result else None,
         f"{prefix}_used_extrapolated_compute": result.used_extrapolated_compute if result else None,
     }
 

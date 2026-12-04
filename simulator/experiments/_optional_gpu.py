@@ -2,6 +2,7 @@
 
 from functools import cache
 from pathlib import Path
+from typing import Callable
 
 from ..config import Topology
 from ..optimization.exhaustive import exhaustive_search
@@ -34,12 +35,16 @@ def optional_gpu_comparison(topology: Topology) -> dict:
 
 
 def run_sweep(
-    output_dir: Path, name: str, factor: str, values: tuple[float, ...], xlabel: str
+    output_dir: Path, name: str, factor: str, values: tuple[float, ...], xlabel: str,
+    *, extra_metrics: Callable[[float, dict], dict] | None = None,
 ) -> None:
     rows = [
         {factor: value, **optional_gpu_comparison(optional_gpu_topology(**{factor: value}))}
         for value in values
     ]
+    if extra_metrics is not None:
+        for row in rows:
+            row.update(extra_metrics(row[factor], row))
     plt = pyplot()
     fig, axes = plt.subplots(1, 2, figsize=(8.8, 3.5), layout="constrained")
     for prefix, label, color, marker in (

@@ -65,6 +65,14 @@ def test_microbatches_overlap_and_share_gpu_fifo(scenario):
     assert result.compute_bottleneck == "b"
 
 
+def test_prefill_stream_matches_fill_plus_bottleneck_service(scenario):
+    topology, model, allocation = scenario
+    result = simulate_pipeline(allocation, topology, model, Workload(2, 1, 1, 3, 100))
+    # The first pass takes 2 + 1 + 3 seconds. Then B finishes a batch every 3 seconds.
+    assert result.makespan_seconds == 6 + 99 * 3
+    assert result.output_tokens_per_second == pytest.approx(100 / 303)
+
+
 def test_decode_waits_for_previous_pass_on_each_microbatch(scenario):
     topology, model, allocation = scenario
     result = simulate_pipeline(allocation, topology, model, Workload(2, 2, 1, 2, 2))

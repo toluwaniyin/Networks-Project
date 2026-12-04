@@ -5,6 +5,8 @@ from itertools import permutations
 from pathlib import Path
 
 from ..config import NetworkLink, Topology
+from ..costs import gpu_memory_bytes
+from ..optimization._placement import layer_capacities
 from ..optimization.baselines import replicas_baseline
 from ..optimization.exhaustive import exhaustive_search
 from ._reporting import EXCLUDE, INCLUDE, metrics, output_argument, pyplot, save
@@ -41,12 +43,17 @@ def run(output_dir: Path) -> None:
                 model = replace(MODEL, num_layers=layers, total_parameters=parameters)
                 pipeline = exhaustive_search(topology, model, WORKLOAD).best_throughput
                 replicas = replicas_baseline(topology, model, WORKLOAD)
+                layer_capacity = layer_capacities(topology, model, WORKLOAD)[topology.gpus[0].id]
+                replica_bytes = gpu_memory_bytes(topology.gpus[0], model,
+                                                 replace(WORKLOAD, concurrent_microbatches=1), layers)
                 cases.append({
                     "model_parameters_millions": parameters / 1e6,
                     "model_layers": layers,
                     "memory_per_gpu_gb": memory,
                     "link_bandwidth_gbps": bandwidth,
                     "directed_link_count": len(topology.links),
+                    "pipeline_layer_capacity_per_gpu": layer_capacity,
+                    "replica_required_bytes_per_gpu": replica_bytes,
                     "seed": WORKLOAD.random_seed,
                     **metrics(pipeline, "pipeline"),
                     **metrics(replicas, "replicas"),
