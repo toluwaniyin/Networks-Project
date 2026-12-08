@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from simulator.calibration.clos_profiles import gpu_profiles
+from simulator.calibration.clos_profiles import gpu, gpu_profiles
 from simulator.calibration.data import GPUObservation, build_gpu_profiles
 from simulator.profiles import TokenComputeProfile
 
@@ -29,3 +29,11 @@ def test_bundled_gpu_profiles_use_published_token_axis():
     assert h100_decode.estimate(4, 128, 2).seconds == pytest.approx(
         decode.estimate(4, 128, 2).seconds / 1.5
     )
+
+
+@pytest.mark.parametrize(("kind", "memory_gb"), [("L4", 24), ("T4", 16), ("V100", 16)])
+def test_mixed_cluster_profiles_use_device_capacity_and_helix_curve(kind, memory_gb):
+    device = gpu("test", kind)
+    assert device.memory_capacity_bytes == memory_gb * 1_000_000_000
+    assert f"/{kind.lower()}/" in device.decode_profile.source
+    assert not device.decode_profile.estimate(2, 1, 1).extrapolated

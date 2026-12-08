@@ -24,6 +24,9 @@ SEEDS = (5820, 5821, 5822)
 SLOTS = 8
 BUDGET = 768
 LEVELS = (0, .25, .5, .75, .9, .95, .99)
+SELECTION_LEVELS = (*LEVELS, .995, .9995, .9999)
+SELECTION_GPUS = {1: "H100", 4: "H100", 8: "A100", 11: "L4", 14: "T4",
+                  17: "H100", 20: "A100", 23: "V100"}
 
 
 def load_pairs(name):
@@ -99,6 +102,44 @@ def network_experiment(name, pairs, mixed, local_load, remote_load, uplink, rate
     return rows
 
 
+def selection_fabric(mixed, load):
+    """Vary both rack-0 uplinks while leaving rack 1 to rack 2 clear."""
+    devices = tuple(gpu(f"g{i:03}", SELECTION_GPUS.get(i, "H100") if mixed else "H100")
+                    for i in range(24))
+    available = frozenset(devices[i].id for i in SELECTION_GPUS)
+    overrides = {}
+    for spine in ("spine:0", "spine:1"):
+        overrides["tor:0", spine] = overrides[spine, "tor:0"] = load
+    return clos(devices, available=available, overrides=overrides)
+
+
+def selection_experiment(name, pairs, mixed, load, rate, n):
+    topology = selection_fabric(mixed, load)
+    problem = PlacementProblem(topology, MODEL, pairs, SLOTS)
+    requests = sample_requests(pairs, n, seed=SEEDS[0], arrival_rate=rate)
+    choices = (("heuristic", heuristic(problem, budget=BUDGET)),
+               ("dp", dynamic_program(problem, timeout=2)),
+               ("compute", baseline(problem, "compute")),
+               ("network", baseline(problem, "network")))
+    candidates = [dict(id=device.id, type=device.gpu_type, rack=i // 8,
+                       memory_bytes=device.memory_capacity_bytes,
+                       max_layers=problem.capacities[device.id])
+                  for i, device in enumerate(topology.gpus) if topology.is_available(device.id)]
+    rows = []
+    for policy, choice in choices:
+        row = measure(problem, choice, requests, workload=name, policy=policy,
+                      cluster="heterogeneous" if mixed else "homogeneous", congestion=load,
+                      residual_gbps=100 * (1 - load), seed=SEEDS[0], offered_rps=rate,
+                      request_count=n, available_gpus=candidates)
+        if choice.allocation is not None:
+            order = choice.allocation.gpu_ids
+            row["paths"] = [dict(source=a, destination=b, edges=topology.physical_paths[a, b],
+                                 residual_gbps=topology.link(a, b).bandwidth_bits_per_second / 1e9)
+                            for a, b in zip(order, order[1:])]
+        rows.append(row)
+    return rows
+
+
 def search_experiment(name, pairs, count, seed, rate, n):
     topology = scattered_fabric(count, seed)
     started = perf_counter()
@@ -122,8 +163,9 @@ def search_experiment(name, pairs, count, seed, rate, n):
     return rows
 
 
-def job_setup(pairs):
-    problem = PlacementProblem(scattered_fabric(10, SEEDS[0]), MODEL, pairs, SLOTS)
+def job_setup(pairs, topology=None):
+    topology = topology if topology is not None else scattered_fabric(10, SEEDS[0])
+    problem = PlacementProblem(topology, MODEL, pairs, SLOTS)
     h, d = heuristic(problem, budget=BUDGET), dynamic_program(problem, timeout=2)
     pilot = sample_requests(pairs, 64, seed=SEEDS[0] + 1000)
     rh, rd = (simulate_stream(choice.allocation, problem.topology, MODEL, pilot, SLOTS)
@@ -131,7 +173,7 @@ def job_setup(pairs):
     return problem, h, d, rh, rd
 
 
-def jobs(name, pairs, context, count, cost):
+def jobs(name, pairs, context, count, cost, *, record_drain=False):
     problem, h, d, rh, rd = context
     expected = mean(g for _, g in pairs)
     rate = 1.8 * max(rh, rd) / expected
@@ -163,6 +205,14 @@ def jobs(name, pairs, context, count, cost):
                             decision=run.decision, switch_at_s=run.switch_at,
                             predicted_savings_s=run.predicted_savings,
                             actual_savings_s=runs[0][1].metrics.makespan_seconds - run.metrics.makespan_seconds))
+        if record_drain:
+            rows[-1].update(
+                congestion=.9995, residual_mbps=50,
+                drained_at_s=run.drained_at,
+                drain_s=run.drained_at - plan.ready_at if run.drained_at is not None else None,
+                reconfiguration_s=(run.switch_at - run.drained_at
+                                   if run.switch_at is not None else None),
+            )
     return rows
 
 
@@ -171,10 +221,11 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "results")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--switch-cost", type=float, default=1.)
-    parser.add_argument("--only", type=int, choices=(1, 2, 3, 4))
+    parser.add_argument("--only", choices=("1", "2", "3", "4", "selection", "hybrid-stress"))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    data = args.output / ("core_smoke.jsonl" if args.smoke else "core_results.jsonl")
+    target = "hybrid_stress" if args.only == "hybrid-stress" else "core"
+    data = args.output / (f"{target}_smoke.jsonl" if args.smoke else f"{target}_results.jsonl")
     done = {record["key"] for record in map(json.loads, data.read_text().splitlines())} if data.exists() else set()
 
     def run(key, function):
@@ -183,16 +234,26 @@ def main():
             with data.open("a") as file:
                 file.write(json.dumps(dict(key=key, rows=function())) + "\n")
 
+    if args.only == "hybrid-stress":
+        pairs = load_pairs("summarization")
+        load = .9995
+        context = job_setup(pairs, selection_fabric(True, load))
+
+        for count in ((10,) if args.smoke else (10, 100, 1000, 10000)):
+            run(f"4/hybrid-stress/{count}/{args.switch_cost}",
+                lambda: jobs("summarization", pairs, context, count, args.switch_cost, record_drain=True))
+        return
+
     for name in WORKLOADS:
         pairs = load_pairs(name)
         # Reuse the previously measured overloaded arrival rates from the
         # 256-request, 8-candidate capacity pilot.
         rate = {"summarization": 1.3473866279690117, "decode": .2947322039541147}[name]
         n = 8 if args.smoke else 40
-        if name == "summarization" and args.only in (None, 1):
+        if name == "summarization" and args.only in (None, "1"):
             for local, remote in product((0., .99), LEVELS[:1] if args.smoke else LEVELS):
                 run(f"1/{local}/{remote}", lambda: network_experiment(name, pairs, False, local, remote, 100e9, rate, n))
-        if args.only in (None, 2):
+        if args.only in (None, "2"):
             # Four decades of residual bandwidth. Nominal rates and loads
             # are explicit; the local candidate's path is always clear.
             points = [(100, 0.), (100, .9), (100, .99), (10, .95), (10, .99),
@@ -200,12 +261,18 @@ def main():
             for uplink, remote in points[:1] if args.smoke else points:
                 run(f"2/{name}/{uplink}/{remote}",
                     lambda: network_experiment(name, pairs, True, 0, remote, uplink * 1e9, rate, n))
-        if args.only in (None, 3):
+        for group, mixed in (("1", False), ("2", True)):
+            if args.only in (None, group, "selection"):
+                levels = SELECTION_LEVELS[:1] if args.smoke else SELECTION_LEVELS
+                for load in levels:
+                    run(f"{group}/selection/{name}/{load}",
+                        lambda: selection_experiment(name, pairs, mixed, load, rate, n))
+        if args.only in (None, "3"):
             for count, seed in product((4,) if args.smoke else (4, 6, 8, 10, 12, 16, 32, 64),
                                        SEEDS[:1] if args.smoke else SEEDS):
                 run(f"3/{name}/{count}/{seed}",
                     lambda: search_experiment(name, pairs, count, seed, rate, n))
-        if args.only in (None, 4):
+        if args.only in (None, "4"):
             sizes = (10,) if args.smoke else (10, 100, 1000, 10000)
             keys = [f"4/{name}/{count}/{args.switch_cost}" for count in sizes]
             if any(key not in done for key in keys):

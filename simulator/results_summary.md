@@ -9,11 +9,30 @@ The simulator samples complete pairs and generates independent Poisson arrivals.
 | CNN/DailyMail summarization | 1,500 | 863.6 | 67.7 | 772 / 63 | 1,784 / 116 | 2,405 / 492 |
 | Azure decode-heavy subset | 1,170 | 88.4 | 536.0 | 34 / 498 | 313 / 1,118 | 506 / 3,812 |
 
-## 1. Identical H100s
+## Main result. Allocation across eight available GPUs
+
+Both allocators could choose any subset without an anchor. The available IDs were `g001, g004` on rack 0, `g008, g011, g014` on rack 1 and `g017, g020, g023` on rack 2. Both rack 0 spine links were swept in both directions. Rack 1 could still reach rack 2 on a clear route. Both workloads ran with 40 requests and fixed Poisson streams (seed 5820). The stress points at 99.5%, 99.95%, and 99.99% leave 500, 50, and 10 Mbit/s on the affected 100 Gbit/s links.
+
+| Available pool | Workload | Heuristic / DP at 0% (tokens/s) | Heuristic / DP at 99.99% (tokens/s) | Membership change |
+|---|---|---:|---:|---|
+| All H100 | CNN/DailyMail | 56.27 / 56.27 | 50.95 / 50.95 | Both drop the two rack 0 H100s at 50 Mbit/s |
+| All H100 | Azure | 53.37 / 53.37 | 47.14 / 47.14 | Both drop the two rack 0 H100s at 10 Mbit/s |
+| Mixed | CNN/DailyMail | 37.80 / 37.81 | 26.15 / 26.38 | DP drops rack 0 at 50 Mbit/s. Heuristic drops it at 10 Mbit/s after a different intermediate selection. |
+| Mixed | Azure | 35.17 / 35.17 | 31.27 / 31.27 | Both keep the same eight GPUs and layer counts across the sweep |
+
+Both methods kept all eight GPUs through the standard 0–99% sweep in all four cases. An unchanged set can still mask order changes. For example, the homogeneous heuristic moved rack 0 from the beginning of the pipeline at 0% to the end at 25% while keeping 10 layers per stage. Once the homogeneous allocations excluded rack 0, each remaining GPU took 13 or 14 layers.
+
+At 50 Mbit/s on mixed CNN/DailyMail, the heuristic kept three H100s (27/27/26 layers), including two on the congested rack, and achieved **15.74 tokens/s**. DP found a six-stage path using only racks 1 and 2 and achieved **26.38 tokens/s**. That placement had a lower surrogate service time as well (1.90 vs. 2.44 s/request). This is a miss by the bounded heuristic on this case. At 10 Mbit/s the heuristic also chose those six GPUs, in a different order. Mixed Azure retained the extra compute throughout. Under the surrogate, GPU stage demand was still larger than the affected boundary demand at 10 Mbit/s. CNN/DailyMail's longer prompts send more prefill activation bytes and make its placements more sensitive to the network.
+
+Smaller devices could participate without hosting the same number of layers as an H100. At zero congestion, the mixed DP assigned 16 layers per H100, 11 per A100, 6 to V100, and 2 each to L4 and T4. The memory ceiling was 7 layers on each 16 GB device, 11–12 on the L4, and 41–42 on the 80 GB devices. The network-only baseline consistently chose the two same-rack H100s, yielding 24.46 and 23.90 tokens/s on CNN/DailyMail and Azure, respectively. Compute-only kept all eight GPUs in each case but fell to 5.06 tokens/s in homogeneous CNN/DailyMail and 4.89 tokens/s in mixed CNN/DailyMail at 10 Mbit/s. Median heuristic search time across the four settings was 3.0–4.2 ms per setting, versus 14.3–16.2 ms for DP. These results describe one fixed layout, one paired stream per workload, and the timing assumptions above.
+
+[GPU selection heatmap](plots/core_selection_heatmap.pdf) · [Throughput versus congestion](plots/core_selection_throughput.pdf) · [GPU profile sources](calibration/sources.md) · [Raw results](results/core_results.jsonl)
+
+## Pairwise control 1. Identical H100s
 
 With clear local access, the nearby pipeline delivered 24.456 tokens/s and the remote pipeline fell from 24.455 to 23.989 tokens/s across the remote congestion sweep. With local access at 99% utilization, the nearby pipeline fell to 24.264 tokens/s. The remote pipeline led at 95% remote utilization (24.400 tokens/s) and fell behind at 99% (23.989 tokens/s). All these placements used a 40/40 layer split. Contention and serialization on the remote route changed which identical GPU was preferable. [Clos diagram](plots/core_topology.pdf) · [Homogeneous comparison](plots/core_homogeneous.pdf)
 
-## 2. Nearby A100 versus remote H100
+## Pairwise control 2. Nearby A100 versus remote H100
 
 The two earlier implementations covered remote residual bandwidth down to 1 Gbit/s. The current sweep extended to 1 Mbit/s with the same GPU profiles and clear local access. Both workloads crossed over, at different bandwidths.
 
@@ -50,3 +69,17 @@ The hybrid admitted eight requests before DP completed in every default case. Th
 In a separate 10-request Azure sensitivity check with zero configured switching delay, the rule predicted only 0.000059 s of savings and switched. The drain paused admission, and the realized job was 52.95 s slower than heuristic-only. The simple rule therefore needs a switching cost that represents the admission pause when the estimated gain is small.
 
 The earlier hybrid jobs began with an empty queue and sometimes switched before the first arrival. This version starts inference before background DP finishes, uses a new scattered pool, and applies a single throughput-based rule at DP completion. Those changes account for differences from the previous job results. The earlier two-stage paper run used a fixed workload. The current controlled sweeps sample empirical paired lengths and Poisson arrivals, so their absolute rates differ while the homogeneous reversal persists. The fabric, GPU proxies and request dependencies carry over from the broader evaluation. [Job completion](plots/core_jobs.pdf) · [Raw results](results/core_results.jsonl) · Historical comparisons are preserved on the `archive/pre-cleanup-65820` branch.
+
+
+### Targeted hybrid run at 50 Mbit/s
+
+This follow-up uses the mixed CNN/DailyMail case where the three-stage heuristic placement was slower than the six-stage DP placement. The first eight requests were queued at submission and later requests arrived at the existing job protocol's Poisson rate, about 0.78 requests/s. An independent 64-request pilot estimated 16.91 tokens/s for the heuristic and 29.29 for DP. The measured allocations took 2.00 and 13.92 ms, respectively.
+
+| Requests | Heuristic only (s) | DP only (s) | Hybrid (s) | Hybrid time saved vs heuristic (s) |
+|---:|---:|---:|---:|---:|
+| 10 | 40.35 | 24.43 | 42.23 | -1.88 |
+| 100 | 416.19 | 236.11 | 250.74 | +165.46 |
+| 1,000 | 4,056.66 | 2,300.06 | 2,313.06 | +1,743.60 |
+| 10,000 | 40,421.86 | 22,942.18 | 22,954.15 | +17,467.71 |
+
+The hybrid switched in all four jobs. The eight requests it had admitted took **30.78 s** to drain after DP returned, followed by the configured **1.00 s** reconfiguration delay. The simulator traced that drain through request completion. The reconfiguration delay is a model input. On the 10-request job, the rule predicted a 2.39 s gain and the hybrid instead lost 1.88 s to heuristic-only. On longer jobs it beat heuristic-only, while **DP-only finished first at every size**. The measured DP search took milliseconds and the hybrid's initial work ran for tens of seconds on a slower placement before it could switch. [Raw targeted results](results/hybrid_stress_results.jsonl)

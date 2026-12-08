@@ -8,12 +8,16 @@ from .data import build_gpu_profiles, read_gpu_observations
 from ..config import GPU, ModelConfig
 
 MODEL = ModelConfig(80, 70_000_000_000, 8192, 64, 8, 128, 2, 2, 2)
+CAPACITY_GB = {"A100": 80, "H100": 80, "L4": 24, "T4": 16, "V100": 16}
 SPEEDUPS = {"prefill": 2.0, "decode": 1.5}
 
 
 @cache
 def gpu_profiles(gpu_type: str):
     curves = build_gpu_profiles(read_gpu_observations(Path(__file__).with_name("gpu_profiles.csv")))
+    if gpu_type in {"L4", "T4", "V100"}:
+        key = (f"{gpu_type}-{CAPACITY_GB[gpu_type]}GB", "Llama-2-70B", "unspecified")
+        return tuple(curves[(*key, phase)] for phase in SPEEDUPS)
     result = []
     for phase, speedup in SPEEDUPS.items():
         profile = curves["A100-40GB", "Llama-2-70B", "unspecified", phase]
@@ -28,7 +32,8 @@ def gpu_profiles(gpu_type: str):
 
 
 def gpu(gpu_id: str, gpu_type: str) -> GPU:
-    if gpu_type not in {"A100", "H100"}:
+    if gpu_type not in CAPACITY_GB:
         raise ValueError("Unknown GPU type")
-    return GPU(gpu_id, gpu_type + "-80GB", 80_000_000_000,
+    capacity = CAPACITY_GB[gpu_type]
+    return GPU(gpu_id, f"{gpu_type}-{capacity}GB", capacity * 1_000_000_000,
                *gpu_profiles(gpu_type), reserved_memory_bytes=2_000_000_000)
