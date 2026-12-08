@@ -57,6 +57,8 @@ def validate_allocation(
 
     for gpu_id, layers in zip(allocation.gpu_ids, allocation.layer_counts, strict=True):
         gpu = topology.gpu(gpu_id)
+        if not topology.is_available(gpu_id):
+            raise ValueError(f"GPU {gpu_id} is unavailable")
         required = gpu_memory_bytes(gpu, model, workload, layers)
         if required > gpu.memory_capacity_bytes:
             raise ValueError(f"GPU {gpu_id} needs {required} bytes, has {gpu.memory_capacity_bytes}")

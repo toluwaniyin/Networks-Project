@@ -1,0 +1,234 @@
+"""Placement over empirical request pairs using a bottleneck-service surrogate."""
+
+from dataclasses import dataclass
+from functools import cache
+from itertools import islice
+from statistics import mean
+from time import perf_counter
+
+import numpy as np
+
+from .config import Allocation, ModelConfig, Topology
+from .profiles import TokenComputeProfile
+from .workloads import memory_envelope
+from .optimization._placement import layer_capacities, split_layers
+from .optimization.heuristic import _neighbor_orders
+
+
+class PlacementProblem:
+    """Mean full-request service on the busiest stage or logical boundary."""
+
+    def __init__(self, topology: Topology, model: ModelConfig, pairs, concurrency: int):
+        self.topology = topology
+        self.model = model
+        self.capacities = layer_capacities(topology, model, memory_envelope(pairs, concurrency))
+        self.ids = tuple(sorted(g for g, cap in self.capacities.items() if cap))
+        self.compute = {}
+        # Hash profiles by identity via GPU type-independent object equality.
+        by_profile = {}
+        for gpu in self.ids:
+            hw = topology.gpu(gpu)
+            key = id(hw.prefill_profile), id(hw.decode_profile)
+            if key not in by_profile:
+                prefill = hw.prefill_profile
+                decode = hw.decode_profile
+                prefill_time = cache(lambda p: prefill.estimate(1, p, 1).seconds)
+                if isinstance(decode, TokenComputeProfile):
+                    step = decode.estimate(1, 1, 1).seconds
+                    by_profile[key] = mean(prefill_time(p) + (g - 1) * step for p, g in pairs)
+                else:
+                    step_time = cache(lambda c: decode.estimate(1, c, 1).seconds)
+                    by_profile[key] = mean(prefill_time(p) + sum(step_time(p + i) for i in range(1, g))
+                                           for p, g in pairs)
+            self.compute[gpu] = by_profile[key]
+        payload_bits = 8 * model.hidden_dimension * model.bytes_per_activation * mean(
+            p + g - 1 for p, g in pairs
+        )
+        passes = mean(g for _, g in pairs)
+        self.links = {
+            (link.source_gpu, link.destination_gpu):
+            payload_bits / link.bandwidth_bits_per_second + passes * link.latency_seconds
+            for link in topology.links
+            if self.capacities[link.source_gpu] and self.capacities[link.destination_gpu]
+        }
+
+    def balanced(self, order, *, even=False):
+        if any(pair not in self.links for pair in zip(order, order[1:])):
+            return None
+        layers = split_layers(tuple(self.capacities[g] for g in order),
+                              tuple(1.0 if even else self.compute[g] for g in order),
+                              self.model.num_layers)
+        return Allocation(order, layers) if layers is not None else None
+
+    def score(self, allocation):
+        stage = max(self.compute[g] * n for g, n in
+                    zip(allocation.gpu_ids, allocation.layer_counts, strict=True))
+        order = allocation.gpu_ids
+        return max(stage, max((self.links[p] for p in zip(order, order[1:])), default=0))
+
+
+@dataclass(frozen=True)
+class Search:
+    allocation: Allocation | None
+    inspected: int
+    status: str
+    runtime: float
+
+
+def dynamic_program(problem: PlacementProblem, *, timeout: float = 1) -> Search:
+    """Exact minimax surrogate when complete, with best feasible incumbent.
+
+    For (subset,last), keep only the order minimizing worst boundary service.
+    Stage minimax depends on the subset alone and is solved by split_layers.
+    Appending an edge is monotone in the retained boundary maximum.
+    """
+    start = perf_counter()
+    ids = problem.ids
+    n = len(ids)
+    best = None
+    best_score = float("inf")
+    inspected = 0
+    frontier = {(1 << i, i): (0., (g,)) for i, g in enumerate(ids)}
+    for _ in range(min(n, problem.model.num_layers)):
+        following = {}
+        for (mask, last), (network, order) in frontier.items():
+            if perf_counter() - start >= timeout:
+                return Search(best, inspected, "timeout", perf_counter() - start)
+            inspected += 1
+            allocation = problem.balanced(order)
+            if allocation is not None:
+                value = problem.score(allocation)
+                if value < best_score:
+                    best, best_score = allocation, value
+            if len(order) == problem.model.num_layers:
+                continue
+            for i, gpu in enumerate(ids):
+                if mask & (1 << i):
+                    continue
+                edge = problem.links.get((ids[last], gpu))
+                if edge is None:
+                    continue
+                state = mask | (1 << i), i
+                value = max(network, edge)
+                previous = following.get(state)
+                if previous is None or value < previous[0]:
+                    following[state] = value, (*order, gpu)
+        frontier = following
+        if not frontier:
+            break
+    return Search(best, inspected, "complete" if best else "infeasible", perf_counter() - start)
+
+
+def heuristic(problem: PlacementProblem, *, budget: int = 768) -> Search:
+    """Bounded beam across stage counts followed by existing order neighbors."""
+    if budget < 1:
+        raise ValueError("Budget must be positive")
+    start = perf_counter()
+    ids = problem.ids
+    if sum(problem.capacities.values()) < problem.model.num_layers:
+        return Search(None, 0, "infeasible", perf_counter() - start)
+    # Start several pipelines, then grow using cheap boundary/compute ranks.
+    ranked = sorted(ids, key=lambda g: (problem.compute[g], -problem.capacities[g], g))
+    beam = [(g,) for g in ranked[:8]]
+    best = None
+    best_key = (float("inf"), float("inf"))
+    inspected = 0
+    seen = set()
+
+    def assess(order):
+        nonlocal best, best_key, inspected
+        seen.add(order)
+        inspected += 1
+        candidate = problem.balanced(order)
+        if candidate is None:
+            return (1, -sum(problem.capacities[g] for g in order))
+        value = problem.score(candidate)
+        # Break plateaus by total service then continue exploring longer paths.
+        key = (value, sum(problem.compute[g] * n for g, n in zip(order, candidate.layer_counts))
+               + sum(problem.links[p] for p in zip(order, order[1:])))
+        if key < best_key:
+            best, best_key = candidate, key
+        return (0, *key)
+
+    for _ in range(min(len(ids), problem.model.num_layers)):
+        candidates = sorted((assess(order), order) for order in islice(beam, budget - inspected))
+        if not candidates or inspected == budget:
+            break
+        beam = []
+        for _, order in candidates[:4]:
+            unused = sorted((g for g in ranked if g not in order and (order[-1], g) in problem.links),
+                            key=lambda g: (max(problem.links[order[-1], g], problem.compute[g]),
+                                           -problem.capacities[g], g))
+            beam.extend((*order, g) for g in unused[:8])
+        # Leave some budget for insertion, removal, replacement, and order changes.
+        if inspected >= budget // 2 and best is not None:
+            break
+    while best is not None and inspected < budget:
+        previous = best
+        for order in _neighbor_orders(best.gpu_ids, ids):
+            if order not in seen and len(order) <= problem.model.num_layers:
+                assess(order)
+                if inspected == budget:
+                    break
+        if previous == best:
+            break
+    status = "budget" if inspected == budget else ("complete" if best else "no_feasible_seed")
+    return Search(best, inspected, status, perf_counter() - start)
+
+
+def baseline(problem: PlacementProblem, strategy: str, *, seed: int = 0) -> Search:
+    start = perf_counter()
+    ids = problem.ids
+    best = None
+    inspected = 0
+    best_key = (float("inf"),)
+    if strategy == "compute":
+        ranked = sorted(ids, key=lambda g: (problem.compute[g], g))
+        orders = [tuple(ranked[:i]) for i in range(1, min(len(ids), problem.model.num_layers) + 1)]
+    elif strategy == "network":
+        # Greedy locality paths from every start, with no compute-dependent ranking.
+        orders = []
+        for first in ids:
+            order = (first,)
+            while len(order) < min(len(ids), problem.model.num_layers) and sum(
+                problem.capacities[g] for g in order
+            ) < problem.model.num_layers:
+                following = [g for g in ids if g not in order and (order[-1], g) in problem.links]
+                if not following:
+                    break
+                nxt = min(following, key=lambda g: (problem.links[order[-1], g], g))
+                order += (nxt,)
+            orders.append(order)
+    elif strategy == "random":
+        rng = np.random.default_rng(seed)
+        orders = []
+        for _ in range(32):
+            if not ids:
+                break
+            shuffled = tuple(str(g) for g in rng.permutation(ids))
+            size = int(rng.integers(1, min(len(ids), problem.model.num_layers) + 1))
+            orders.append(shuffled[:size])
+            if sum(problem.capacities[g] for g in shuffled[:size]) < problem.model.num_layers:
+                orders.append(shuffled[:problem.model.num_layers])
+    else:
+        raise ValueError(f"Unknown strategy {strategy}")
+
+    for order in orders:
+        if not order:
+            continue
+        inspected += 1
+        alloc = problem.balanced(order, even=strategy in {"network", "random"})
+        if alloc is None:
+            continue
+        if strategy == "compute":
+            key = (max(problem.compute[g] * n for g, n in zip(order, alloc.layer_counts)),)
+        elif strategy == "network":
+            demands = [problem.links[p] for p in zip(order, order[1:])]
+            key = (max(demands, default=0), sum(demands), order)
+        else:
+            key = (0,)
+        if key < best_key:
+            best, best_key = alloc, key
+        if strategy == "random":
+            break
+    return Search(best, inspected, "complete" if best else "infeasible", perf_counter() - start)

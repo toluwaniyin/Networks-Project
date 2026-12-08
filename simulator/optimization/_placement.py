@@ -15,6 +15,9 @@ from ..costs import (
 def layer_capacities(topology: Topology, model: ModelConfig, workload: Workload) -> dict[str, int]:
     capacities = {}
     for gpu in topology.gpus:
+        if not topology.is_available(gpu.id):
+            capacities[gpu.id] = 0
+            continue
         low, high = 0, model.num_layers
         while low < high:
             middle = (low + high + 1) // 2

@@ -38,7 +38,7 @@ def exhaustive_search(
     if search_budget is not None and (type(search_budget) is not int or search_budget < 0):
         raise ValueError("Search budget must be a nonnegative integer or None")
     started = perf_counter()
-    ids = sorted(gpu.id for gpu in topology.gpus)
+    ids = sorted(gpu.id for gpu in topology.gpus if topology.is_available(gpu.id))
     required = set(required_gpu_ids)
     if not required.issubset(ids):
         raise ValueError("Required GPUs must exist in the topology")

@@ -1,0 +1,60 @@
+{
+  "azure_row_limit": 2000000,
+  "context_limit": 4096,
+  "seed": {
+    "cnn": 5820,
+    "code": 5821,
+    "conv": 5822
+  },
+  "eligible": {
+    "cnn": 11490,
+    "code": 1690,
+    "conv": 420
+  },
+  "stats": {
+    "summarization": {
+      "n": 1500,
+      "prompt": {
+        "mean": 863.598,
+        "median": 772.0,
+        "p95": 1784.1,
+        "maximum": 2405
+      },
+      "output": {
+        "mean": 67.71666666666667,
+        "median": 63.0,
+        "p95": 116.0,
+        "maximum": 492
+      }
+    },
+    "decode": {
+      "n": 1170,
+      "prompt": {
+        "mean": 88.43675213675213,
+        "median": 34.0,
+        "p95": 312.54999999999995,
+        "maximum": 506
+      },
+      "output": {
+        "mean": 535.9794871794871,
+        "median": 498.0,
+        "p95": 1117.8499999999997,
+        "maximum": 3812
+      }
+    }
+  },
+  "cnn_sha256": "04e322d2634a96dba76bf9a6294fbbe48e0b36abeae43f13d86ba2c3bebffe4e",
+  "cnn_source": "https://huggingface.co/datasets/abisee/cnn_dailymail/resolve/main/3.0.0/test-00000-of-00001.parquet",
+  "cnn_instruction": "Summarize the following article:\n\n",
+  "tokenizer": "tiktoken 0.9.0 cl100k_base",
+  "vocabulary_sha256": "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
+  "azure_sources": {
+    "code": "https://github.com/Azure/AzurePublicDataset/releases/download/dataset-llm-2024/AzureLLMInferenceTrace_code_1week.csv",
+    "conv": "https://github.com/Azure/AzurePublicDataset/releases/download/dataset-llm-2024/AzureLLMInferenceTrace_conv_1week.csv"
+  },
+  "azure_prefix_sha256": {
+    "code": "3d3746cb57618ad39ae49e33ab4ef62293509f8bf3c031ee8c772ff5b05d953a",
+    "conv": "965508cd0de79ef27a1683cb9abb3e96b534b072c52a8328e322e9b151a10d1b"
+  },
+  "azure_filter": "0 < ContextTokens <= 512; GeneratedTokens >= 256 and >= 2*ContextTokens; sum <= 4096"
+}

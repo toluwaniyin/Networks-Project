@@ -22,8 +22,8 @@ def _directed_paths(topology: Topology, gpu_ids: tuple[str, ...], limit: int) ->
 def all_gpus_baseline(topology: Topology, model: ModelConfig, workload: Workload) -> PipelineResult | None:
     """Use the lexicographically first connected order and even layer counts."""
     capacities = layer_capacities(topology, model, workload)
-    ids = tuple(sorted(capacities))
-    if not ids or len(ids) > model.num_layers or not all(capacities.values()):
+    ids = tuple(sorted(gpu for gpu in capacities if topology.is_available(gpu)))
+    if not ids or len(ids) > model.num_layers or not all(capacities[gpu] for gpu in ids):
         return None
     if sum(capacities.values()) < model.num_layers:
         return None

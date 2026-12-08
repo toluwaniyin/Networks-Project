@@ -67,6 +67,19 @@ class _Resource:
         return self.available_at
 
 
+def _reserve_path(resources: tuple[_Resource, ...], ready: float, duration: float) -> float:
+    """Reserve a common serialization interval on every directed path link."""
+    start = ready
+    for resource in resources:
+        if resource.available_at > start:
+            start = resource.available_at
+    finish = start + duration
+    for resource in resources:
+        resource.available_at = finish
+        resource.busy_seconds += duration
+    return finish
+
+
 @dataclass
 class _Microbatch:
     size: int
@@ -85,9 +98,10 @@ def simulate_pipeline(
     smaller. Prefill emits the first token. Each subsequent token requires a
     full decode pass, with context equal to prompt length plus emitted tokens.
 
-    Links stay busy for their full modeled transfer time. GPUs and links can
-    overlap, with no shared NIC or switch contention. Return-token transfer
-    and per-request compute variation within a microbatch are ignored.
+    On a Clos topology, transfers share directed physical resources through
+    circuit reservations during serialization. Legacy logical links are busy
+    for the full transfer duration. Return-token transfer and variation within
+    a microbatch are ignored.
     """
     validate_allocation(allocation, topology, model, workload)
     return _simulate((allocation,), topology, model, workload, PipelineResult, allocation)
@@ -105,7 +119,8 @@ def simulate_replicas(
     local_workload = replace(workload, concurrent_microbatches=1)
     gpu_ids = tuple(sorted(
         gpu.id for gpu in topology.gpus
-        if gpu_memory_bytes(gpu, model, local_workload, model.num_layers)
+        if topology.is_available(gpu.id)
+        and gpu_memory_bytes(gpu, model, local_workload, model.num_layers)
         <= gpu.memory_capacity_bytes
     ))
     if not gpu_ids:
@@ -133,7 +148,13 @@ def _simulate(
         for source, destination in zip(path.gpu_ids, path.gpu_ids[1:]):
             pipeline.extend(((source, destination), destination))
         operations.append(pipeline)
-        resources.update((resource, _Resource()) for resource in pipeline)
+        for key in pipeline:
+            physical = topology.physical_paths.get(key)
+            if physical:
+                for edge in physical:
+                    resources.setdefault(edge, _Resource())
+            else:
+                resources.setdefault(key, _Resource())
 
     events: list[tuple[float, int, int, _Microbatch]] = []
     event_order = count()
@@ -169,8 +190,14 @@ def _simulate(
         nonlocal used_extrapolation
         cost = operation_cost(batch.path, operation, batch.size, batch.tokens_generated)
         used_extrapolation |= cost.extrapolated
-        resource = resources[operations[batch.path][operation]]
-        finished_at = resource.schedule(ready_at, cost.seconds)
+        key = operations[batch.path][operation]
+        physical = topology.physical_paths.get(key)
+        if physical:
+            latency = topology.link(*key).latency_seconds
+            finished_at = _reserve_path(tuple(resources[edge] for edge in physical),
+                                        ready_at, cost.seconds - latency) + latency
+        else:
+            finished_at = resources[key].schedule(ready_at, cost.seconds)
         heappush(events, (finished_at, next(event_order), operation, batch))
 
     def admit(ready_at: float) -> None:

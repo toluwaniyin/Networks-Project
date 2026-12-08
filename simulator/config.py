@@ -1,8 +1,15 @@
+
+
+from __future__ import annotations
 """Configuration objects and loading for a simulator scenario."""
 import json
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .topology import Edge, PhysicalLink
 
 from .profiles import ComputeProfile, ProfilePoint, TokenComputeProfile
 
@@ -54,6 +61,10 @@ class NetworkLink:
 class Topology:
     gpus: tuple[GPU, ...]
     links: tuple[NetworkLink, ...]
+    available_gpu_ids: frozenset[str] | None = None
+    physical_links: dict[Edge, PhysicalLink] = field(default_factory=dict)
+    physical_paths: dict[Edge, tuple[Edge, ...]] = field(default_factory=dict)
+    rack_by_gpu: dict[str, int] = field(default_factory=dict)
     _gpus: dict[str, GPU] = field(init=False, repr=False, compare=False)
     _links: dict[tuple[str, str], NetworkLink] = field(init=False, repr=False, compare=False)
 
@@ -64,8 +75,15 @@ class Topology:
             raise ValueError("Duplicate GPU ID or directed link")
         if any(source not in gpus or destination not in gpus for source, destination in links):
             raise ValueError("Link endpoint is absent from topology")
+        if self.available_gpu_ids is not None and not self.available_gpu_ids <= gpus.keys():
+            raise ValueError("Available GPU is absent from topology")
         object.__setattr__(self, "_gpus", gpus)
         object.__setattr__(self, "_links", links)
+
+    def is_available(self, gpu_id: str) -> bool:
+        return gpu_id in self._gpus and (
+            self.available_gpu_ids is None or gpu_id in self.available_gpu_ids
+        )
 
     def gpu(self, gpu_id: str) -> GPU:
         if gpu_id not in self._gpus:
