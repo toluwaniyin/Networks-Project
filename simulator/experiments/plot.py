@@ -1,195 +1,183 @@
-"""Render the selection results and the existing paper figures."""
-
+"""Render the six figures for the final measurement-based paper."""
 import argparse
 import json
-from collections import defaultdict
+from itertools import product
+from pathlib import Path
+from statistics import median
 
 import numpy as np
 
-from ._reporting import pyplot
-from .paper import LEVELS, ROOT, WORKLOADS
+from ._reporting import figure_topology, pyplot
+from .scenarios import ROOT
 
-COLORS = dict(nearby="#466EB5", remote="#B5483D", heuristic="#007C83",
-              dp="#80529B", hybrid="#D16935")
-TITLES = dict(summarization="CNN/DailyMail", decode="Azure decode-heavy")
-
-
-def curve(ax, rows, x, y, label, *, color=None, style="-o"):
-    groups = defaultdict(list)
-    for row in rows:
-        if row.get(y) is not None:
-            groups[row[x]].append(row[y])
-    if not groups:
-        return
-    from statistics import median
-    keys = sorted(groups)
-    ax.plot(keys, [median(groups[k]) for k in keys], style, label=label, color=color, markersize=4)
-    if any(len(g) > 1 for g in groups.values()):
-        ax.fill_between(keys, [min(groups[k]) for k in keys], [max(groups[k]) for k in keys],
-                        alpha=.12, color=color, linewidth=0)
+WORKLOADS = {"summarization": "CNN/DailyMail", "decode": "Azure decode-heavy"}
+ALGORITHMS = {"heuristic": "Original heuristic", "dp": "Original DP",
+              "physical": "Physical-link heuristic", "exhaustive": "Exhaustive physical",
+              "hybrid": "Original hybrid", "drain-aware": "Drain-aware hybrid"}
+COLORS = {"heuristic": "#176C80", "dp": "#A05045", "physical": "#5B4996",
+          "exhaustive": "#586B40", "hybrid": "#986127", "drain-aware": "#5B4996"}
 
 
-def plot_selection(plt, rows, save):
-    policies = {"heuristic": ("Heuristic", "#007C83", "-o"),
-                "dp": ("DP", "#80529B", "--s"),
-                "compute": ("Compute only", "#B5483D", ":^"),
-                "network": ("Network only", "#466EB5", "-.D")}
-    cases = [(cluster, workload) for cluster in ("homogeneous", "heterogeneous")
-             for workload in WORKLOADS]
-    levels = sorted({r["congestion"] for r in rows})
-    ticks = [f"{100 * level:g}" for level in levels]
-    maximum = max(n for row in rows for n in row.get("layers", ()))
-    stress_boundary = len(LEVELS) - .5
-    heat, heat_axes = plt.subplots(4, 4, figsize=(14, 10), layout="constrained", sharex=True)
-    rates, rate_axes = plt.subplots(2, 2, figsize=(9, 5.8), layout="constrained", sharex=True)
-    for i, (cluster, workload) in enumerate(cases):
-        subset = [r for r in rows if r["cluster"] == cluster and r["workload"] == workload]
-        devices = subset[0]["available_gpus"]
-        title = f"{cluster.title()} · {TITLES[workload]}"
-        rate_ax = rate_axes.flat[i]
-        for j, (policy, (label, color, style)) in enumerate(policies.items()):
-            runs = {r["congestion"]: r for r in subset if r["policy"] == policy}
-            matrix = np.full((len(devices), len(levels)), np.nan)
-            for col, level in enumerate(levels):
-                run = runs[level]
-                if "gpus" in run:
-                    layers = dict(zip(run["gpus"], run["layers"], strict=True))
-                    matrix[:, col] = [layers.get(device["id"], 0) for device in devices]
-            ax = heat_axes[i, j]
-            im = ax.imshow(matrix, aspect="auto", cmap="Blues", vmin=0, vmax=maximum)
-            for (row, col), value in np.ndenumerate(matrix):
-                ax.text(col, row, "—" if np.isnan(value) else f"{value:.0f}", ha="center",
-                        va="center", fontsize=7, color="white" if value > .55 * maximum else "#203040")
-            ax.set_yticks(range(len(devices)), labels=[
-                f"{d['id']} · {d['type']} · R{d['rack']}" for d in devices] if j == 0 else [])
-            ax.tick_params(axis="y", length=0, labelsize=7)
-            ax.grid(False)
+def read(results, section):
+    with (results / f"validity_{section}.jsonl").open() as file:
+        return [row for row in map(json.loads, file) if row.get("experiment") != "metadata"]
+
+
+def figure_profiles(plt, rows):
+    fig, axes = plt.subplots(2, 2, figsize=(8.4, 7.1), layout="constrained")
+    panels = [("dense", "context", "Dense operators · token count"),
+              ("prefill", "context", "Prefill attention · prompt length"),
+              ("decode", "context", "Decode attention · cached length"),
+              ("decode", "batch", "Decode attention · batch size")]
+    for ax, (operator, axis, title) in zip(axes.flat, panels, strict=True):
+        selected = [r for r in rows if r["operator"] == operator and r["axis"] == axis]
+        values = [r["measured_s"] * 1e3 for r in selected]
+        ax.plot([min(values), max(values)], [min(values), max(values)], color="#87929C", lw=1)
+        for device, color in (("A100", COLORS["heuristic"]), ("H100", COLORS["dp"])):
+            points = [r for r in selected if r["device"] == device]
+            ax.scatter([r["measured_s"] * 1e3 for r in points],
+                       [r["predicted_s"] * 1e3 for r in points],
+                       s=13, alpha=.55, color=color, label=device)
+        ax.set(xscale="log", yscale="log", title=title,
+               xlabel="Measured time (ms)", ylabel="Predicted time (ms)")
+    axes[0, 0].legend()
+    return fig
+
+
+def figure_network(plt, rows):
+    fig, axes = plt.subplots(2, 2, figsize=(9, 6), layout="constrained")
+    for i, (workload, title) in enumerate(WORKLOADS.items()):
+        for j, kind in enumerate(("controlled", "selection")):
+            ax = axes[i, j]
+            algorithms = ("local", "remote") if j == 0 else ("heuristic", "dp", "physical")
+            for batch, style in [(1, "--"), (4, "-")]:
+                for algorithm in algorithms:
+                    series = sorted((r for r in rows if r.get("kind") == kind and r["workload"] == workload
+                                     and r["timing"] == "vidur" and r["mixed"] and r["uplink_gbps"] == 100
+                                     and r["algorithm"] == algorithm and r["batch"] == batch),
+                                    key=lambda r: r["residual_gbps"])
+                    label = {"local": "Local A100", "remote": "Remote H100"}.get(
+                        algorithm, ALGORITHMS.get(algorithm))
+                    color = {"local": COLORS["heuristic"], "remote": COLORS["dp"]}.get(
+                        algorithm, COLORS.get(algorithm))
+                    ax.plot([r["residual_gbps"] for r in series], [r["tps"] for r in series],
+                            style, marker=".", color=color, label=f"{label}, B={batch}")
+            if kind == "selection":
+                marked = [r for r in series if not r["includes_rack0"]]
+                ax.scatter([r["residual_gbps"] for r in marked], [r["tps"] for r in marked],
+                           facecolors="none", edgecolors=COLORS["physical"], s=70, zorder=4,
+                           label="Rack 0 excluded, physical B=4")
+            ax.set(xscale="log", title=f"{title} · {'GPU pair' if j == 0 else 'eight GPUs'}",
+                   xlabel="Affected uplink residual capacity (Gbit/s)", ylabel="Output tokens/s")
             if i == 0:
-                ax.set_title(label)
-            if j == 0:
-                ax.set_ylabel(title, fontsize=9)
-            for line in (1.5, 4.5):
-                ax.axhline(line, color="#A7B6C4", lw=.7)
-            ax.axvline(stress_boundary, color="#8495A7", lw=1)
+                ax.legend(fontsize=7)
+    return fig
 
-            rate_ax.plot(range(len(levels)), [runs[x].get("output_tps", np.nan) for x in levels],
-                         style, label=label, color=color, markersize=3.5)
-        rate_ax.set_title(title)
-        rate_ax.set_ylabel("Output tokens/s")
-        rate_ax.axvline(stress_boundary, color="#8495A7", lw=.8)
-    for ax in (*heat_axes[-1], *rate_axes[-1]):
-        ax.set_xticks(range(len(levels)), labels=ticks, rotation=45, ha="right", fontsize=8)
-        ax.set_xlabel("Rack 0 uplink congestion (%)")
-    heat.colorbar(im, ax=heat_axes, label="Assigned layers per GPU", shrink=.7)
-    rate_axes[0, 0].legend(fontsize=8, ncol=2, loc="lower left")
-    save(heat, "selection_heatmap")
-    save(rates, "selection_throughput")
 
+def figure_physical(plt, optimum, robust):
+    fig, (left, right) = plt.subplots(1, 2, figsize=(9, 3.7), layout="constrained")
+    groups = [*product(WORKLOADS, (0, .99, .9995)), ("synthetic", None)]
+    x = np.arange(len(groups))
+    for i, algorithm in enumerate(("heuristic", "dp", "physical", "exhaustive")):
+        ratios = []
+        for workload, load in groups:
+            group = {r["algorithm"]: r for r in optimum
+                     if r.get("workload", "synthetic") == workload and r.get("congestion") == load}
+            ratios.append(group[algorithm]["physical_objective_s"] /
+                          group["exhaustive"]["physical_objective_s"])
+        left.bar(x + (i - 1.5) * .19, ratios, width=.18, color=COLORS[algorithm],
+                 label=ALGORITHMS[algorithm])
+    labels = [f"{'CNN' if w == 'summarization' else 'Azure'}\n{load:.2%}"
+              if load is not None else "Shared edge\nfixture" for w, load in groups]
+    left.set(xticks=x, xticklabels=labels, ylabel="Physical objective / exhaustive minimum",
+             title="Small placements")
+    left.legend(fontsize=7)
+    keys = ("workload", "congestion", "layout_seed", "stream_seed")
+    paired = {}
+    for row in robust:
+        paired.setdefault(tuple(row[k] for k in keys), {})[row["algorithm"]] = row
+    for algorithm, offset in (("dp", -.09), ("physical", .09)):
+        values = [100 * (r[algorithm]["tps"] / r["heuristic"]["tps"] - 1) for r in paired.values()]
+        values.sort()
+        right.step(values, np.arange(1, len(values) + 1) / len(values), where="post",
+                   color=COLORS[algorithm], label=ALGORITHMS[algorithm])
+        right.axvline(median(values), ymin=0, ymax=.12 + offset, color=COLORS[algorithm])
+    right.axvline(0, color="#87929C", lw=.8)
+    right.set(xlabel="Throughput change vs original heuristic (%)",
+              ylabel="Fraction of paired runs", title="Eight-GPU paired throughput")
+    right.legend(fontsize=8)
+    return fig
+
+
+def figure_robust(plt, rows):
+    fig, axes = plt.subplots(1, 2, figsize=(9, 3.9), layout="constrained")
+    loads = sorted({r["congestion"] for r in rows})
+    for ax, (workload, title) in zip(axes, WORKLOADS.items(), strict=True):
+        for index, algorithm in enumerate(("heuristic", "dp", "physical")):
+            data = [[r["tps"] for r in rows if r["workload"] == workload and r["congestion"] == load
+                     and r["algorithm"] == algorithm] for load in loads]
+            color = COLORS[algorithm]
+            ax.boxplot(data, positions=np.arange(len(loads)) + (index - 1) * .23, widths=.19,
+                       patch_artist=True, boxprops={"facecolor": color, "alpha": .55},
+                       medianprops={"color": "black"}, flierprops={"markersize": 3}, manage_ticks=False)
+            ax.plot([], [], color=color, label=ALGORITHMS[algorithm])
+        ax.set(xticks=range(len(loads)), xticklabels=[f"{load:.2%}" for load in loads],
+               xlabel="Rack 0 uplink background utilization", ylabel="Output tokens/s", title=title)
+    axes[0].legend(fontsize=8)
+    return fig
+
+
+def figure_jobs(plt, rows):
+    fig, axes = plt.subplots(2, 3, figsize=(11.3, 6.0), layout="constrained",
+                             gridspec_kw={"width_ratios": [1, 1, .9]})
+    regular = [r for r in rows if not r["stress"]]
+    policies = ("heuristic", "dp", "hybrid", "drain-aware")
+    for i, (workload, title) in enumerate(WORKLOADS.items()):
+        for j, size in enumerate((10, 256)):
+            ax = axes[i, j]
+            group = [r for r in regular if r["workload"] == workload and r["job_size"] == size]
+            baseline = {r["pool"]: r["completion_s"] for r in group if r["algorithm"] == "heuristic"}
+            for algorithm, style in zip(policies, ("--", "-s", "-^", ":o"), strict=True):
+                series = [r for r in group if r["algorithm"] == algorithm and "completion_s" in r]
+                ax.plot([r["pool"] for r in series],
+                        [r["completion_s"] / baseline[r["pool"]] for r in series], style,
+                        markersize=4, color=COLORS[algorithm], label=ALGORITHMS[algorithm])
+            ax.set(title=f"{title} · {size} requests", xlabel="Available GPUs",
+                   ylabel="Completion time / heuristic", xticks=sorted(baseline))
+        timing = ("baseline", "vidur")[i]
+        stress = {r["algorithm"]: r for r in rows if r["stress"] and r["timing"] == timing}
+        base = stress["heuristic"]["completion_s"]
+        ax = axes[i, 2]
+        ax.bar(range(4), [stress[p]["completion_s"] / base for p in policies],
+               color=[COLORS[p] for p in policies])
+        ax.axhline(1, color="#87929C", lw=.8)
+        ax.set(title=f"50 Mbit/s stress · {timing}", ylabel="Completion time / heuristic",
+               xticks=range(4), xticklabels=["Heur.", "DP", "Hybrid", "Drain-aware"])
+        ax.tick_params(axis="x", labelsize=7)
+    axes[0, 0].legend(fontsize=7)
+    return fig
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--selection-only", action="store_true")
+    parser.add_argument("--results", type=Path, default=ROOT / "results")
+    parser.add_argument("--output", type=Path, default=ROOT / "plots")
     args = parser.parse_args()
-    rows = defaultdict(list)
-    selection = []
-    for line in (ROOT / "results/core_results.jsonl").read_text().splitlines():
-        record = json.loads(line)
-        if "/selection/" in record["key"]:
-            selection.extend(record["rows"])
-        else:
-            rows[int(record["key"][0])].extend(record["rows"])
+    args.output.mkdir(parents=True, exist_ok=True)
     plt = pyplot()
-
-    def save(fig, name):
-        for extension in ("pdf", "png"):
-            fig.savefig(ROOT / "plots" / f"core_{name}.{extension}", dpi=300, bbox_inches="tight")
-        plt.close(fig)
-
-    if selection:
-        plot_selection(plt, selection, save)
-    if args.selection_only:
-        return
-
-    fig, ax = plt.subplots(figsize=(7, 3.2))
-    ax.set(xlim=(-.2, 2.2), ylim=(-.2, 2.45))
-    ax.axis("off")
-    positions = {"Spine 0": (.6, 2), "Spine 1": (1.4, 2),
-                 "ToR 0": (.45, 1.15), "ToR 1": (1.65, 1.15),
-                 "Anchor H100": (.08, .25), "Nearby GPU": (.8, .25), "Remote H100": (1.91, .25)}
-    active = {("Spine 1", "ToR 0"), ("Spine 1", "ToR 1"),
-              ("ToR 0", "Anchor H100"), ("ToR 1", "Remote H100")}
-    edges = [(s, t) for s in ("Spine 0", "Spine 1") for t in ("ToR 0", "ToR 1")]
-    for a, b in edges + [("ToR 0", "Anchor H100"), ("ToR 0", "Nearby GPU"), ("ToR 1", "Remote H100")]:
-        x, y = positions[a]
-        u, v = positions[b]
-        selected = (a, b) in active
-        ax.plot([x, u], [y, v], color=COLORS["remote"] if selected else "#9AA9B7",
-                linewidth=2 if selected else 1.3, zorder=0)
-    for label, (x, y) in positions.items():
-        ax.text(x, y, label, ha="center", va="center",
-                bbox=dict(boxstyle="round,pad=.45", facecolor="#EDF3F7", edgecolor="#617687"))
-    ax.text(1, -.1, "Two racks · eight GPUs per rack · three available", ha="center")
-    save(fig, "topology")
-
-    fig, axs = plt.subplots(1, 2, figsize=(8, 3.1), layout="constrained", sharey=True)
-    for ax, local in zip(axs, (0, .99), strict=True):
-        for label in ("nearby", "remote"):
-            subset = [dict(r, congestion=100 * r["remote_load"]) for r in rows[1]
-                      if r["policy"] == label and r["local_load"] == local]
-            curve(ax, subset, "congestion", "output_tps", label.title(), color=COLORS[label])
-        ax.set(xlabel="Remote uplink utilization (%)", title=f"Local access at {local:.0%}")
-    axs[0].set_ylabel("Output tokens/s")
-    axs[1].legend()
-    save(fig, "homogeneous")
-
-    fig, axs = plt.subplots(1, 2, figsize=(8, 3.1), layout="constrained")
-    for ax, name in zip(axs, WORKLOADS, strict=True):
-        for label, title in (("nearby", "Nearby A100"), ("remote", "Distant H100")):
-            curve(ax, [r for r in rows[2] if r["workload"] == name and r["policy"] == label],
-                  "remote_gbps", "output_tps", title, color=COLORS[label])
-        ax.set(xscale="log", xlabel="Remote residual bandwidth (Gbit/s)",
-               ylabel="Output tokens/s", title=TITLES[name])
-        ax.legend()
-    save(fig, "heterogeneous")
-
-    for metric, ylabel, output in (("search_s", "Allocation wall time (s)", "runtime"),
-                                    ("gap_dp_pct", "Heuristic gap vs DP (%)", "gap")):
-        fig, axs = plt.subplots(1, 2, figsize=(8, 3.15), layout="constrained")
-        for ax, name in zip(axs, WORKLOADS, strict=True):
-            study = [r for r in rows[3] if r["workload"] == name]
-            for policy in ("heuristic", "dp") if metric == "search_s" else ("heuristic",):
-                choices = [r for r in study if r["policy"] == policy]
-                completed = [r for r in choices if r.get("dp_status", r["status"]) != "timeout"]
-                timed = [r for r in choices if r.get("dp_status", r["status"]) == "timeout"]
-                # On the runtime plot, only DP's own timeout status matters.
-                if metric == "search_s" and policy == "heuristic":
-                    completed, timed = choices, []
-                curve(ax, completed, "available", metric, policy.title(), color=COLORS[policy])
-                curve(ax, timed, "available", metric, "Timeout incumbent" if metric != "search_s"
-                      else "DP timed out", color=COLORS["dp"], style="x")
-            ax.set(xscale="log", xlabel="Available GPUs", ylabel=ylabel, title=TITLES[name])
-            ticks = sorted({r["available"] for r in study})
-            ax.set_xticks(ticks, labels=ticks)
-            ax.tick_params(axis="x", which="minor", bottom=False, labelbottom=False)
-            if metric == "search_s":
-                ax.set_yscale("log")
-            else:
-                ax.axhline(0, color="#84929F", linewidth=.8)
-            ax.legend(fontsize=8)
-        save(fig, output)
-
-    fig, axs = plt.subplots(1, 2, figsize=(8, 3.2), layout="constrained")
-    for ax, name in zip(axs, WORKLOADS, strict=True):
-        for label in ("heuristic", "dp", "hybrid"):
-            curve(ax, [r for r in rows[4] if r["workload"] == name and r["policy"] == label
-                       and r["switch_cost_s"] == 1], "job_size", "completion_s",
-                  label.title(), color=COLORS[label],
-                  style={"heuristic": "-o", "dp": "--s", "hybrid": ":^"}[label])
-        ax.set(xscale="log", yscale="log", xlabel="Job size (requests)",
-               ylabel="Total completion time (s)", title=TITLES[name])
-        ax.legend()
-    save(fig, "jobs")
+    topology = figure_topology(plt)
+    topology.savefig(args.output / "core_topology.pdf", dpi=300, bbox_inches="tight")
+    plt.close(topology)
+    robust = read(args.results, "robust")
+    for name, figure in (
+        ("profiles", figure_profiles(plt, read(args.results, "profiles"))),
+        ("network", figure_network(plt, read(args.results, "network") + read(args.results, "network-tail"))),
+        ("physical", figure_physical(plt, read(args.results, "optimum"), robust)),
+        ("robustness", figure_robust(plt, robust)),
+        ("jobs", figure_jobs(plt, read(args.results, "job"))),
+    ):
+        figure.savefig(args.output / f"validity_{name}.pdf")
+        plt.close(figure)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Results from the four paper experiments
+# Historical baseline results
 
 ## Workloads
 
@@ -26,11 +26,11 @@ At 50 Mbit/s on mixed CNN/DailyMail, the heuristic kept three H100s (27/27/26 la
 
 Smaller devices could participate without hosting the same number of layers as an H100. At zero congestion, the mixed DP assigned 16 layers per H100, 11 per A100, 6 to V100, and 2 each to L4 and T4. The memory ceiling was 7 layers on each 16 GB device, 11–12 on the L4, and 41–42 on the 80 GB devices. The network-only baseline consistently chose the two same-rack H100s, yielding 24.46 and 23.90 tokens/s on CNN/DailyMail and Azure, respectively. Compute-only kept all eight GPUs in each case but fell to 5.06 tokens/s in homogeneous CNN/DailyMail and 4.89 tokens/s in mixed CNN/DailyMail at 10 Mbit/s. Median heuristic search time across the four settings was 3.0–4.2 ms per setting, versus 14.3–16.2 ms for DP. These results describe one fixed layout, one paired stream per workload, and the timing assumptions above.
 
-[GPU selection heatmap](plots/core_selection_heatmap.pdf) · [Throughput versus congestion](plots/core_selection_throughput.pdf) · [GPU profile sources](calibration/sources.md) · [Raw results](results/core_results.jsonl)
+[GPU selection heatmap](plots/baseline/core_selection_heatmap.pdf) · [Throughput versus congestion](plots/baseline/core_selection_throughput.pdf) · [GPU profile sources](calibration/sources.md) · [Raw results](results/core_results.jsonl)
 
 ## Pairwise control 1. Identical H100s
 
-With clear local access, the nearby pipeline delivered 24.456 tokens/s and the remote pipeline fell from 24.455 to 23.989 tokens/s across the remote congestion sweep. With local access at 99% utilization, the nearby pipeline fell to 24.264 tokens/s. The remote pipeline led at 95% remote utilization (24.400 tokens/s) and fell behind at 99% (23.989 tokens/s). All these placements used a 40/40 layer split. Contention and serialization on the remote route changed which identical GPU was preferable. [Clos diagram](plots/core_topology.pdf) · [Homogeneous comparison](plots/core_homogeneous.pdf)
+With clear local access, the nearby pipeline delivered 24.456 tokens/s and the remote pipeline fell from 24.455 to 23.989 tokens/s across the remote congestion sweep. With local access at 99% utilization, the nearby pipeline fell to 24.264 tokens/s. The remote pipeline led at 95% remote utilization (24.400 tokens/s) and fell behind at 99% (23.989 tokens/s). All these placements used a 40/40 layer split. Contention and serialization on the remote route changed which identical GPU was preferable. [Clos diagram](plots/core_topology.pdf) · [Homogeneous comparison](plots/baseline/core_homogeneous.pdf)
 
 ## Pairwise control 2. Nearby A100 versus remote H100
 
@@ -41,7 +41,7 @@ The two earlier implementations covered remote residual bandwidth down to 1 Gbit
 | CNN/DailyMail | 17.185 | 23.989 | 50–100 Mbit/s. Remote delivered 13.451 and 17.651 tokens/s. |
 | Azure | 16.935 | 23.889 | 1–10 Mbit/s. Remote delivered 6.410 and 22.465 tokens/s. |
 
-These are brackets from sampled points. The crossover values come from a deliberately broad bandwidth stress test. CNN/DailyMail sends more prompt activation bytes per request than the Azure subset. The larger residual bandwidth needed to preserve the H100 lead is consistent with that difference. [Mixed-GPU comparison](plots/core_heterogeneous.pdf)
+These are brackets from sampled points. The crossover values come from a deliberately broad bandwidth stress test. CNN/DailyMail sends more prompt activation bytes per request than the Azure subset. The larger residual bandwidth needed to preserve the H100 lead is consistent with that difference. [Mixed-GPU comparison](plots/baseline/core_heterogeneous.pdf)
 
 ## 3. Heuristic versus DP
 
@@ -49,7 +49,7 @@ Both workloads used three availability/congestion seeds. At 10 candidates, media
 
 Across the 15 completed-DP comparisons per workload, the median signed throughput gap was **0%**. The range was **−12.76% to +0.45%** for CNN/DailyMail (3.31 pp SD) and **−0.326% to +0.019%** for Azure (0.085 pp SD). The negative values mean the heuristic achieved more simulated throughput. DP is exact for its bottleneck-service surrogate when it finishes. It can lose in the simulator because physically shared links, arrival gaps, and autoregressive scheduling affect throughput beyond that surrogate. Timeout incumbents are marked separately.
 
-At 10 available GPUs, mean rates across seeds for heuristic / DP / compute-only / network-only were 50.91 / 48.96 / 47.58 / 16.47 tokens/s for CNN/DailyMail and 58.44 / 58.38 / 58.33 / 17.17 for Azure. Random averaged 28.11 ± 12.61 and 32.59 ± 18.86 tokens/s, respectively, across nine allocations per workload. [Search runtime](plots/core_runtime.pdf) · [Throughput gap](plots/core_gap.pdf)
+At 10 available GPUs, mean rates across seeds for heuristic / DP / compute-only / network-only were 50.91 / 48.96 / 47.58 / 16.47 tokens/s for CNN/DailyMail and 58.44 / 58.38 / 58.33 / 17.17 for Azure. Random averaged 28.11 ± 12.61 and 32.59 ± 18.86 tokens/s, respectively, across nine allocations per workload. [Search runtime](plots/baseline/core_runtime.pdf) · [Throughput gap](plots/baseline/core_gap.pdf)
 
 ## 4. Short and long jobs
 
@@ -68,7 +68,7 @@ The hybrid admitted eight requests before DP completed in every default case. Th
 
 In a separate 10-request Azure sensitivity check with zero configured switching delay, the rule predicted only 0.000059 s of savings and switched. The drain paused admission, and the realized job was 52.95 s slower than heuristic-only. The simple rule therefore needs a switching cost that represents the admission pause when the estimated gain is small.
 
-The earlier hybrid jobs began with an empty queue and sometimes switched before the first arrival. This version starts inference before background DP finishes, uses a new scattered pool, and applies a single throughput-based rule at DP completion. Those changes account for differences from the previous job results. The earlier two-stage paper run used a fixed workload. The current controlled sweeps sample empirical paired lengths and Poisson arrivals, so their absolute rates differ while the homogeneous reversal persists. The fabric, GPU proxies and request dependencies carry over from the broader evaluation. [Job completion](plots/core_jobs.pdf) · [Raw results](results/core_results.jsonl) · Historical comparisons are preserved on the `archive/pre-cleanup-65820` branch.
+The earlier hybrid jobs began with an empty queue and sometimes switched before the first arrival. This version starts inference before background DP finishes, uses a new scattered pool, and applies a single throughput-based rule at DP completion. Those changes account for differences from the previous job results. The earlier two-stage paper run used a fixed workload. The current controlled sweeps sample empirical paired lengths and Poisson arrivals, so their absolute rates differ while the homogeneous reversal persists. The fabric, GPU proxies and request dependencies carry over from the broader evaluation. [Job completion](plots/baseline/core_jobs.pdf) · [Raw results](results/core_results.jsonl) · Historical comparisons are preserved on the `archive/pre-cleanup-65820` branch.
 
 
 ### Targeted hybrid run at 50 Mbit/s
@@ -86,7 +86,7 @@ The hybrid switched in all four jobs. The eight requests it had admitted took **
 
 ## Supplemental checks
 
-From the directory containing `simulator/`, run `python -m simulator.experiments.extra_checks` to regenerate [extra_checks.jsonl](results/extra_checks.jsonl). Run `python -m simulator.experiments.make_heatmap` to render the [paper heatmap](plots/core_selection_heatmap_paper.pdf) from the committed core results.
+From the directory containing `simulator/`, run `python -m simulator.experiments.validation` to regenerate [extra_checks.jsonl](results/extra_checks.jsonl). Run `python -m simulator.experiments.archive.make_heatmap` to render the [paper heatmap](plots/baseline/core_selection_heatmap_paper.pdf) from the committed core results.
 
 - **Exhaustive validation.** The three-GPU, four-block correctness fixture yielded 39 feasible ordered partitions. Exhaustive enumeration and completed DP both gave a minimum of 0.060 s/request. This comparison establishes exactness for the fixture's bottleneck surrogate. Simulated end-to-end throughput is a separate objective.
 - **Heuristic failure at 50 Mbit/s.** On the original mixed CNN/DailyMail layout, the heuristic chose `[g001, g004, g017]` with blocks `[27, 27, 26]` and a surrogate score of 2.439712 s/request. DP chose `[g008, g011, g014, g017, g020, g023]` with blocks `[19, 3, 3, 29, 19, 7]` and scored 1.900992 s/request. All four budgets (768, 1536, 3072, 6144) screened 145 candidate orders and returned the same heuristic allocation and score. The best of the 43 feasible immediate neighboring orders, each scored with its balanced block partition, tied the heuristic's score. The heuristic stopped at a local minimum over that neighborhood with budget remaining.
@@ -206,14 +206,17 @@ Selected results are shown in seconds. Each entry is total completion time, with
 
 ## Reproduction
 
-From the simulator's parent directory, with NumPy, Matplotlib and pytest available, run the sections in the following order. Use `--output` on the experiment command for an independent set of raw results. The plotting command reads the checked-in results directory.
+Run from the directory containing `simulator/` with NumPy, Matplotlib and pytest installed. A fresh output directory preserves the recorded results.
 
 ```sh
+run_dir=$(mktemp -d)
 for section in profiles pilot network network-tail communication optimum robust job; do
-  python -m simulator.experiments.validity "$section"
+  python -m simulator.experiments.run "$section" --output "$run_dir" || exit
 done
-python -m simulator.experiments.plot_validity
+python -m simulator.experiments.plot --results "$run_dir" --output "$run_dir/plots"
 python -m pytest -q simulator/tests
 ```
+
+For the six final figures from the recorded results, run `python -m simulator.experiments.plot --output "$(mktemp -d)"`. The `baseline` and `validation` modules reproduce the historical results. [All reproduction commands](README.md)
 
 The historical JSONL, workload pools and baseline figures are intact. The new tests cover packed activations, shrinking decode groups, partial admission, the KV reservation, agreement between simulator and allocator service, calibrated context dependence and directed shared-link demand.

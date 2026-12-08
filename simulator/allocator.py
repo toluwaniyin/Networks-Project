@@ -53,6 +53,7 @@ def split_layers(
             heappush(available, ((layers[index] + 1) * per_layer_seconds[index], index))
     return tuple(layers)
 
+
 def _neighbor_orders(order: tuple[str, ...], gpu_ids: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
     unused = tuple(gpu for gpu in gpu_ids if gpu not in order)
     for position in range(len(order) + 1):
@@ -76,7 +77,7 @@ def _neighbor_orders(order: tuple[str, ...], gpu_ids: tuple[str, ...]) -> Iterat
 
 
 class PlacementProblem:
-    """Mean full-request service on the busiest stage or logical boundary."""
+    """Precompute per-request service for stage, boundary and physical-link scoring."""
 
     def __init__(self, topology: Topology, model: ModelConfig, pairs, concurrency: int,
                  *, batch_size: int = 1, batch_pairs=None):
@@ -93,7 +94,7 @@ class PlacementProblem:
         self.capacities = layer_capacities(topology, model, memory_envelope(pairs, concurrency))
         self.ids = tuple(sorted(g for g, cap in self.capacities.items() if cap))
         self.compute = {}
-        # Hash profiles by identity via GPU type-independent object equality.
+        # Reuse the workload estimate for GPUs sharing the same profile objects.
         by_profile = {}
         for gpu in self.ids:
             hw = topology.gpu(gpu)
@@ -126,17 +127,14 @@ class PlacementProblem:
             p + g - 1 for p, g in batch_pairs
         )
         passes /= requests_per_group
-        self.serialization = {
-            (link.source_gpu, link.destination_gpu): payload_bits / link.bandwidth_bits_per_second
-            for link in topology.links
-            if self.capacities[link.source_gpu] and self.capacities[link.destination_gpu]
-        }
-        self.links = {
-            (link.source_gpu, link.destination_gpu):
-            payload_bits / link.bandwidth_bits_per_second + passes * link.latency_seconds
-            for link in topology.links
-            if self.capacities[link.source_gpu] and self.capacities[link.destination_gpu]
-        }
+        self.serialization = {}
+        self.links = {}
+        for link in topology.links:
+            source, destination = boundary = link.source_gpu, link.destination_gpu
+            if self.capacities[source] and self.capacities[destination]:
+                serialization = payload_bits / link.bandwidth_bits_per_second
+                self.serialization[boundary] = serialization
+                self.links[boundary] = serialization + passes * link.latency_seconds
 
     def balanced(self, order, *, even=False):
         if any(pair not in self.links for pair in zip(order, order[1:])):
@@ -154,12 +152,12 @@ class PlacementProblem:
         logical = max((self.links[p] for p in boundaries), default=0)
         if not physical:
             return max(stage, logical)
+        # A circuit occupies every directed edge at the logical path rate.
         demand = {}
         for boundary in boundaries:
             for edge in self.topology.physical_paths.get(boundary, (boundary,)):
                 demand[edge] = demand.get(edge, 0.) + self.serialization[boundary]
         return max(stage, logical, max(demand.values(), default=0))
-
 
 
 @dataclass(frozen=True)

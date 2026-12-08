@@ -6,20 +6,11 @@ from itertools import combinations, permutations
 import numpy as np
 import pytest
 
-from simulator.config import Allocation, GPU, ModelConfig
+from simulator.config import Allocation
 from simulator.allocator import PlacementProblem, dynamic_program
-from simulator.profiles import ComputeProfile, ProfilePoint
+from simulator.experiments._validation_fixture import MODEL, fabric
 from simulator.simulator import SwitchPlan, simulate_stream, switching_savings
-from simulator.topology import clos
 from simulator.workloads import Request, sample_requests
-
-PROFILE = ComputeProfile("test", (ProfilePoint(1, 1, 1, .01),))
-MODEL = ModelConfig(4, 400, 64, 4, 2, 16, 2, 2, 2)
-
-
-def fabric(**kwargs):
-    gpus = tuple(GPU(f"g{i}", "test", 10_000, PROFILE, PROFILE) for i in range(24))
-    return clos(gpus, **kwargs)
 
 
 def test_poisson_reproducibility_and_independence():

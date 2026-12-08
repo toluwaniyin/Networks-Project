@@ -134,7 +134,6 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
     order = count()
     events = []
     current = allocation
-    ops = ()
     deployed = False
     draining = False
     arrived = 0
@@ -145,12 +144,14 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
     def push(at, kind, data=None):
         heappush(events, (at, kind, next(order), data))
 
-    # Arrival and control precede same-time completions and admission.
+    # Event priority breaks ties in the heap. Arrivals, deployment and the
+    # switch decision precede operation completions at the same timestamp.
+    ARRIVAL, DEPLOY, DECIDE_SWITCH, OPERATION_DONE, SWITCH_READY = range(5)
     for r in requests:
-        push(r.arrival, 0, r)
-    push(deploy_at, 1)
+        push(r.arrival, ARRIVAL, r)
+    push(deploy_at, DEPLOY)
     if switch:
-        push(switch.ready_at, 2)
+        push(switch.ready_at, DECIDE_SWITCH)
 
     @cache
     def compile_operations(placement):
@@ -172,10 +173,10 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         return tuple(operations)
 
     @cache
-    def estimate(gpu_id, layers, generated, contexts):
+    def estimate(gpu_id, layers, is_decode, contexts):
         gpu = topology.gpu(gpu_id)
-        profile = gpu.decode_profile if generated else gpu.prefill_profile
-        return estimate_batch(profile, contexts, layers, decode=generated)
+        profile = gpu.decode_profile if is_decode else gpu.prefill_profile
+        return estimate_batch(profile, contexts, layers, decode=is_decode)
 
     def schedule(batch, operation, generated, now):
         nonlocal extrapolated, calls
@@ -186,20 +187,26 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         else:
             resource, gpu, layers, decode = ops[operation]
             if generated and decode is not None:
-                cost, duration = decode, decode.seconds
+                cost = decode
             else:
                 contexts = tuple(r.prompt + generated for r in batch)
                 cost = estimate(gpu.id, layers, bool(generated), contexts)
-                duration = cost.seconds
             extrapolated += cost.extrapolated
             calls += 1
-            finish = resource.schedule(now, duration)
-        push(finish, 3, (batch, operation, generated))
+            finish = resource.schedule(now, cost.seconds)
+        push(finish, OPERATION_DONE, (batch, operation, generated))
 
     def estimate_drain_penalty(now):
+        """Estimate capacity lost while admissions are paused for a drain.
+
+        Each active request has more output to produce because its current pass
+        has yet to complete. Sample empirical lengths conditional on exceeding
+        its generated count. The residual decode passes exclude the current
+        pass, which is already included in the forecast.
+        """
         forecasts = []
         for finish, kind, _, data in events:
-            if kind != 3:
+            if kind != OPERATION_DONE:
                 continue
             batch, operation, generated = data
             contexts = tuple(r.prompt + generated for r in batch)
@@ -219,19 +226,21 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
                     decode_pass += estimate(gpu.id, layers, True, decode_contexts).seconds
                     if i > operation:
                         unfinished_pass += estimate(gpu.id, layers, bool(generated), contexts).seconds
-            plausible = tuple(length - generated - 1 for length in switch.output_pool
-                              if length > generated)
-            if not plausible:
-                plausible = (max(0., switch.expected_output - generated - 1),)
-            forecasts.extend((unfinished_pass, decode_pass, plausible) for _ in batch)
+            remaining_passes = tuple(length - generated - 1 for length in switch.output_pool
+                                     if length > generated)
+            if not remaining_passes:
+                remaining_passes = (max(0., switch.expected_output - generated - 1),)
+            forecasts.extend((unfinished_pass, decode_pass, remaining_passes) for _ in batch)
 
-        # Integrate the slot capacity that would be free for pending requests
-        # while admission is paused. Occupied slots are still doing useful work.
+        # Integrate free slots up to the last projected completion, capped by
+        # unadmitted requests that could use them. Occupied slots still do useful
+        # work. Divide slot-seconds by total slots to get equivalent time.
         pending = len(requests) - arrived + len(waiting)
         rng = Random(0)
         lost = []
         for _ in range(64):
-            ends = sorted(prefix + step * rng.choice(steps) for prefix, step, steps in forecasts)
+            ends = sorted(unfinished + per_pass * rng.choice(remaining)
+                          for unfinished, per_pass, remaining in forecasts)
             free = concurrency - len(ends)
             previous = 0.
             area = 0.
@@ -250,12 +259,12 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
     ops = compile_operations(current)
     while len(completion) < len(requests):
         now, kind, _, data = heappop(events)
-        if kind == 0:
+        if kind == ARRIVAL:
             arrived += 1
             waiting.append(data)
-        elif kind == 1:
+        elif kind == DEPLOY:
             deployed = True
-        elif kind == 2:
+        elif kind == DECIDE_SWITCH:
             if switch.allocation == current:
                 decision = "same_allocation"
             elif not candidate_available(now):
@@ -264,16 +273,22 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
                 decision = "no_improvement"
             else:
                 validate_allocation(switch.allocation, topology, model, envelope)
-                # Admitted requests will finish on the old pipeline.
-                work = sum(r.output for r in waiting) + (len(requests) - arrived) * switch.expected_output
+                # Only unadmitted requests can move to the new pipeline.
+                unarrived = len(requests) - arrived
                 if switch.drain_aware:
-                    work = (len(waiting) + len(requests) - arrived) * switch.expected_output
-                drain_penalty = estimate_drain_penalty(now) if switch.drain_aware else 0.
+                    # Forecast all unadmitted lengths from the workload mean.
+                    work = (len(waiting) + unarrived) * switch.expected_output
+                    drain_penalty = estimate_drain_penalty(now)
+                else:
+                    # Preserve the original rule's exact lengths for requests
+                    # already queued, and use the workload mean for future ones.
+                    work = sum(r.output for r in waiting) + unarrived * switch.expected_output
+                    drain_penalty = 0.
                 predicted = switching_savings(work, switch.incumbent_rate, switch.candidate_rate,
                                               switch.cost + drain_penalty)
                 draining = predicted > 0
                 decision = "draining" if draining else "not_worthwhile"
-        elif kind == 4:
+        elif kind == SWITCH_READY:
             if candidate_available(now):
                 current = switch.allocation
                 ops = compile_operations(current)
@@ -302,9 +317,9 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
 
         if draining and not active and drained is None:
             drained = now
-            push(now + switch.cost, 4)
+            push(now + switch.cost, SWITCH_READY)
         # Coalesce same-time arrivals and admit partial batches without a timer.
-        if deployed and not draining and (not events or events[0][:2] > (now, 2)):
+        if deployed and not draining and (not events or events[0][:2] > (now, DECIDE_SWITCH)):
             while waiting and len(active) < concurrency:
                 size = min(batch_size, len(waiting))
                 if size > concurrency - len(active):

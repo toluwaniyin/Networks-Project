@@ -1,15 +1,22 @@
 """Render the compact paper heatmap from the committed core sweep."""
 
+import argparse
 import json
+from pathlib import Path
 
 import numpy as np
 
-from ._reporting import pyplot
-from .paper import ROOT, SELECTION_LEVELS, WORKLOADS
+from .._reporting import pyplot
+from ..baseline import SELECTION_LEVELS
+from ..scenarios import ROOT, WORKLOADS
 from .plot import TITLES
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "plots" / "baseline")
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
     records = map(json.loads, (ROOT / "results/core_results.jsonl").read_text().splitlines())
     rows = {
         (row["cluster"], row["workload"], row["policy"], row["congestion"]): row
@@ -51,7 +58,7 @@ def main():
                       rotation=45, ha="right", fontsize=7)
     fig.supxlabel("Rack 0 uplink congestion (%)", fontsize=9)
     fig.colorbar(image, ax=axes, label="Assigned Transformer blocks", shrink=.8)
-    fig.savefig(ROOT / "plots/core_selection_heatmap_paper.pdf")
+    fig.savefig(args.output / "core_selection_heatmap_paper.pdf")
     plt.close(fig)
 
 

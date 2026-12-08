@@ -1,19 +1,21 @@
-"""Reproduce the paper's surrogate, heuristic-neighborhood, and layout checks."""
+"""Reproduce the historical exhaustive, heuristic-neighborhood, and layout checks."""
 
+import argparse
 import json
 from dataclasses import replace
 from itertools import combinations, permutations, product
 from math import isclose
+from pathlib import Path
 
 import numpy as np
 
 from ..allocator import PlacementProblem, _neighbor_orders, dynamic_program, heuristic
 from ..calibration.clos_profiles import MODEL, gpu
 from ..config import Allocation
-from ..tests.test_clos import MODEL as FIXTURE_MODEL, fabric
 from ..workloads import sample_requests
-from .paper import (ROOT, SELECTION_GPUS, SLOTS, load_pairs, measure,
-                    selection_fabric)
+from ._validation_fixture import MODEL as FIXTURE_MODEL, fabric
+from .baseline import measure
+from .scenarios import ROOT, SELECTION_GPUS, SLOTS, load_pairs, selection_fabric
 
 
 def placement(problem, allocation):
@@ -92,9 +94,13 @@ def layout_checks(pairs_by_workload):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "results")
+    args = parser.parse_args()
     pairs = {name: load_pairs(name) for name in ("summarization", "decode")}
     rows = [exhaustive_check(), heuristic_check(pairs["summarization"]), *layout_checks(pairs)]
-    output = ROOT / "results" / "extra_checks.jsonl"
+    args.output.mkdir(parents=True, exist_ok=True)
+    output = args.output / "extra_checks.jsonl"
     output.write_text("".join(json.dumps(row) + "\n" for row in rows))
     print(f"Wrote {len(rows) - 2} placement simulations and two surrogate checks to {output}")
 

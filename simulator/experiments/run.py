@@ -10,10 +10,6 @@ from time import perf_counter, process_time
 
 import numpy as np
 
-from .paper import (
-    BUDGET, ROOT, SELECTION_GPUS, SLOTS, WORKLOADS, controlled_fabric, load_pairs,
-    scattered_fabric, selection_fabric,
-)
 from ..allocator import PlacementProblem, Search, dynamic_program, exhaustive_physical, heuristic
 from ..calibration.clos_profiles import MODEL
 from ..calibration.vidur_profiles import validation_points
@@ -22,6 +18,9 @@ from ..profiles import ComputeProfile, ProfilePoint
 from ..simulator import SwitchPlan, simulate_stream
 from ..topology import clos
 from ..workloads import sample_requests
+from .scenarios import (
+    BUDGET, ROOT, SLOTS, WORKLOADS, controlled_fabric, load_pairs, scattered_fabric, selection_fabric,
+)
 
 SEED = 5820
 LAYOUT_SEEDS = (113, 139, 191, 227, 281)
