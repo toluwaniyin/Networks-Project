@@ -1,6 +1,7 @@
 """Placement over empirical request pairs using a bottleneck-service surrogate."""
 
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from functools import cache
 from heapq import heapify, heappop, heappush
 from itertools import combinations, islice, permutations
@@ -60,37 +61,32 @@ def split_layers_fill(
 ) -> tuple[int, ...] | None:
     """Split layers to minimize max(busiest stage, boundary floor, path / in_flight).
 
-    The path term is the whole pipeline's service per request divided by the
-    number of groups that can be in flight. It favors fast GPUs when a pipeline
-    has more stages than groups to fill them, where balancing alone is
-    optimistic. For a stage cap T, the cheapest split with every stage at or
-    below T gives each GPU one layer and fills the fastest GPUs first; trying
-    every distinct T makes the result optimal for this objective.
+    The path term is the pipeline's total service per request divided by the
+    number of groups that can be in flight. For a stage cap T, the cheapest
+    split with every stage at or below T gives each GPU one layer and fills
+    the fastest GPUs first, so trying every distinct T is optimal.
     """
     k = len(capacities)
     if not k <= total_layers <= sum(capacities) or min(capacities) == 0:
         return None
-    by_speed = sorted(range(k), key=lambda i: per_layer_seconds[i])
-    thresholds = sorted({n * c for c, cap in zip(per_layer_seconds, capacities)
-                         for n in range(1, cap + 1)})
-    best, best_value = None, float("inf")
-    for threshold in thresholds:
-        limits = [min(cap, int(threshold / c + 1e-9))
-                  for c, cap in zip(per_layer_seconds, capacities)]
-        if min(limits) < 1 or sum(limits) < total_layers:
-            continue
-        layers = [1] * k
-        remaining = total_layers - k
-        for i in by_speed:
-            take = min(limits[i] - 1, remaining)
-            layers[i] += take
-            remaining -= take
-        stage = max(n * c for n, c in zip(layers, per_layer_seconds))
-        path = sum(n * c for n, c in zip(layers, per_layer_seconds)) + fixed_path_seconds
-        value = max(stage, fixed_bottleneck_seconds, path / in_flight)
-        if value < best_value - 1e-12:
-            best, best_value = tuple(layers), value
-    return best
+    caps = np.asarray(capacities)
+    cost = np.asarray(per_layer_seconds, dtype=float)
+    thresholds = np.unique(np.concatenate(
+        [cost[i] * np.arange(1, caps[i] + 1) for i in range(k)]))
+    limits = np.minimum(caps, np.floor(thresholds[:, None] / cost + 1e-9)).astype(int)
+    feasible = (limits.min(axis=1) >= 1) & (limits.sum(axis=1) >= total_layers)
+    limits = limits[feasible]
+    # Fill extra layers in order of speed, each GPU up to its limit.
+    order = np.argsort(cost, kind="stable")
+    room = limits[:, order] - 1
+    before = np.cumsum(room, axis=1) - room
+    take = np.clip(total_layers - k - before, 0, room)
+    layers = np.empty_like(take)
+    layers[:, order] = take + 1
+    load = layers * cost
+    path = load.sum(axis=1) + fixed_path_seconds
+    value = np.maximum(np.maximum(load.max(axis=1), fixed_bottleneck_seconds), path / in_flight)
+    return tuple(int(n) for n in layers[int(np.argmin(value))])
 
 
 def _neighbor_orders(order: tuple[str, ...], gpu_ids: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
@@ -179,6 +175,21 @@ class PlacementProblem:
                 self.serialization[boundary] = serialization
                 self.links[boundary] = serialization + passes * link.latency_seconds
 
+    def without(self, gpu: str) -> "PlacementProblem":
+        """The same problem after ``gpu`` becomes unavailable.
+
+        Per-GPU compute and the remaining boundary demands are unchanged, so
+        nothing is recomputed.
+        """
+        reduced = copy(self)
+        reduced.ids = tuple(g for g in self.ids if g != gpu)
+        reduced.capacities = {**self.capacities, gpu: 0}
+        reduced.links = {edge: v for edge, v in self.links.items() if gpu not in edge}
+        reduced.serialization = {edge: v for edge, v in self.serialization.items() if gpu not in edge}
+        available = self.topology.available_gpu_ids or frozenset(g.id for g in self.topology.gpus)
+        reduced.topology = replace(self.topology, available_gpu_ids=available - {gpu})
+        return reduced
+
     def balanced(self, order, *, even=False):
         if any(pair not in self.links for pair in zip(order, order[1:])):
             return None
@@ -221,12 +232,15 @@ class Search:
     runtime: float
 
 
-def dynamic_program(problem: PlacementProblem, *, timeout: float = 1) -> Search:
+def dynamic_program(problem: PlacementProblem, *, timeout: float = 1,
+                    table: dict | None = None) -> Search:
     """Exact minimax surrogate when complete, with best feasible incumbent.
 
     For (subset,last), keep only the order minimizing worst boundary service.
     Stage minimax depends on the subset alone and is solved by split_layers.
     Appending an edge is monotone in the retained boundary maximum.
+    If ``table`` is given, it records the best scored placement per GPU set,
+    which ``dp_lookup`` reuses after GPUs leave.
     """
     start = perf_counter()
     ids = problem.ids
@@ -246,6 +260,10 @@ def dynamic_program(problem: PlacementProblem, *, timeout: float = 1) -> Search:
                 value = problem.score(allocation)
                 if value < best_score:
                     best, best_score = allocation, value
+                if table is not None:
+                    key = frozenset(order)
+                    if key not in table or value < table[key][0]:
+                        table[key] = value, allocation
             if len(order) == problem.model.num_layers:
                 continue
             for i, gpu in enumerate(ids):
@@ -265,8 +283,30 @@ def dynamic_program(problem: PlacementProblem, *, timeout: float = 1) -> Search:
     return Search(best, inspected, "complete" if best else "infeasible", perf_counter() - start)
 
 
-def heuristic(problem: PlacementProblem, *, budget: int = 768, physical: bool = False) -> Search:
-    """Bounded beam across stage counts followed by existing order neighbors."""
+def dp_lookup(problem: PlacementProblem, table: dict) -> Search:
+    """Best recorded placement whose GPUs are all still available.
+
+    Scores depend only on the GPUs in a placement, so entries recorded on the
+    full pool stay valid. The answer equals rerunning a completed DP on the
+    remaining GPUs.
+    """
+    start = perf_counter()
+    available = set(problem.ids)
+    best = min(((value, allocation) for gpus, (value, allocation) in table.items()
+                if gpus <= available), key=lambda entry: entry[0], default=None)
+    allocation = best[1] if best else None
+    return Search(allocation, len(table), "complete" if allocation else "infeasible",
+                  perf_counter() - start)
+
+
+def heuristic(problem: PlacementProblem, *, budget: int = 768, physical: bool = False,
+              warm_start: tuple[str, ...] | None = None) -> Search:
+    """Bounded beam across stage counts followed by existing order neighbors.
+
+    With ``warm_start``, skip the beam and seed the neighbor search with that
+    order restricted to available GPUs, plus each unused GPU inserted at each
+    position.
+    """
     if budget < 1:
         raise ValueError("Budget must be positive")
     start = perf_counter()
@@ -296,19 +336,30 @@ def heuristic(problem: PlacementProblem, *, budget: int = 768, physical: bool = 
             best, best_key = candidate, key
         return (0, *key)
 
-    for _ in range(min(len(ids), problem.model.num_layers)):
-        candidates = sorted((assess(order), order) for order in islice(beam, budget - inspected))
-        if not candidates or inspected == budget:
-            break
-        beam = []
-        for _, order in candidates[:4]:
-            unused = sorted((g for g in ranked if g not in order and (order[-1], g) in problem.links),
-                            key=lambda g: (max(problem.links[order[-1], g], problem.compute[g]),
-                                           -problem.capacities[g], g))
-            beam.extend((*order, g) for g in unused[:8])
-        # Leave some budget for insertion, removal, replacement, and order changes.
-        if inspected >= budget // 2 and best is not None:
-            break
+    if warm_start is not None:
+        kept = tuple(g for g in warm_start if g in ids)
+        unused = [g for g in ranked if g not in kept]
+        seeds = [kept] if kept else []
+        seeds += [(*kept[:i], g, *kept[i:]) for i in range(len(kept) + 1) for g in unused]
+        for order in seeds:
+            if inspected == budget:
+                break
+            if order not in seen:
+                assess(order)
+    else:
+        for _ in range(min(len(ids), problem.model.num_layers)):
+            candidates = sorted((assess(order), order) for order in islice(beam, budget - inspected))
+            if not candidates or inspected == budget:
+                break
+            beam = []
+            for _, order in candidates[:4]:
+                unused = sorted((g for g in ranked if g not in order and (order[-1], g) in problem.links),
+                                key=lambda g: (max(problem.links[order[-1], g], problem.compute[g]),
+                                               -problem.capacities[g], g))
+                beam.extend((*order, g) for g in unused[:8])
+            # Leave some budget for insertion, removal, replacement, and order changes.
+            if inspected >= budget // 2 and best is not None:
+                break
     while best is not None and inspected < budget:
         previous = best
         for order in _neighbor_orders(best.gpu_ids, ids):

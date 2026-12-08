@@ -82,6 +82,18 @@ class SwitchPlan:
 
 
 @dataclass(frozen=True)
+class Departure:
+    """A GPU leaves at ``at``; ``allocation`` replaces the pipeline after ``delay``.
+
+    The delay covers searching for the replacement and loading its weights.
+    """
+    at: float
+    gpu: str
+    allocation: Allocation
+    delay: float
+
+
+@dataclass(frozen=True)
 class StreamResult:
     metrics: PipelineResult
     completion: dict[int, float]
@@ -92,6 +104,9 @@ class StreamResult:
     switch_at: float | None
     drained_at: float | None
     predicted_drain_penalty: float | None = None
+    departed_at: float | None = None
+    recovered_at: float | None = None
+    restarted_requests: int = 0
 
 
 def switching_savings(work: float, incumbent_rate: float, candidate_rate: float,
@@ -102,7 +117,7 @@ def switching_savings(work: float, incumbent_rate: float, candidate_rate: float,
 def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConfig,
                     requests: tuple[Request, ...], concurrency: int = 8, *,
                     deploy_at: float = 0, switch: SwitchPlan | None = None,
-                    batch_size: int = 1) -> StreamResult:
+                    batch_size: int = 1, departure: Departure | None = None) -> StreamResult:
     """Schedule ready work FIFO. A prefill produces the first output token.
 
     The circuit approximation reserves every directed path edge for the same
@@ -111,6 +126,10 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
     Admit up to batch_size queued requests whenever that group fits the free
     sequence slots. Dispatch partial groups immediately when the queue is short.
     Pack prompts and drop finished sequences at the end of each pipeline pass.
+
+    If a departing GPU is in the current pipeline, its in-flight work and KV
+    state are lost: active requests return to the front of the queue and
+    restart from prefill once the replacement pipeline is ready.
     """
     if not requests or len({r.id for r in requests}) != len(requests):
         raise ValueError("Requests must be nonempty and IDs unique")
@@ -124,8 +143,16 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
                 or not isfinite(switch.cost) or switch.cost < 0
                 or any(not isfinite(value) or value <= 0 for value in positive)):
             raise ValueError("Invalid switch plan")
+    if departure:
+        if switch:
+            raise ValueError("A run supports either a switch plan or a departure")
+        if (not isfinite(departure.at) or departure.at < 0 or not isfinite(departure.delay)
+                or departure.delay < 0 or departure.gpu in departure.allocation.gpu_ids):
+            raise ValueError("Invalid departure")
     envelope = memory_envelope([(r.prompt, r.output) for r in requests], concurrency)
     validate_allocation(allocation, topology, model, envelope)
+    if departure:
+        validate_allocation(departure.allocation, topology, model, envelope)
 
     resources = defaultdict(_Resource)
     waiting = deque()
@@ -136,6 +163,10 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
     current = allocation
     deployed = False
     draining = False
+    recovering = False
+    epoch = 0
+    departed = recovered = None
+    restarted = 0
     arrived = 0
     decision = "dp_after_completion" if switch else None
     predicted = switched = drained = drain_penalty = None
@@ -146,12 +177,14 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
 
     # Event priority breaks ties in the heap. Arrivals, deployment and the
     # switch decision precede operation completions at the same timestamp.
-    ARRIVAL, DEPLOY, DECIDE_SWITCH, OPERATION_DONE, SWITCH_READY = range(5)
+    ARRIVAL, DEPLOY, DECIDE_SWITCH, OPERATION_DONE, SWITCH_READY, DEPART, RECOVER = range(7)
     for r in requests:
         push(r.arrival, ARRIVAL, r)
     push(deploy_at, DEPLOY)
     if switch:
         push(switch.ready_at, DECIDE_SWITCH)
+    if departure:
+        push(departure.at, DEPART)
 
     @cache
     def compile_operations(placement):
@@ -194,7 +227,7 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
             extrapolated += cost.extrapolated
             calls += 1
             finish = resource.schedule(now, cost.seconds)
-        push(finish, OPERATION_DONE, (batch, operation, generated))
+        push(finish, OPERATION_DONE, (batch, operation, generated, epoch))
 
     def estimate_drain_penalty(now):
         """Estimate capacity lost while admissions are paused for a drain.
@@ -208,7 +241,7 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         for finish, kind, _, data in events:
             if kind != OPERATION_DONE:
                 continue
-            batch, operation, generated = data
+            batch, operation, generated, _ = data
             contexts = tuple(r.prompt + generated for r in batch)
             # Freeze the observed context and batch size for the forecast.
             decode_contexts = tuple(max(r.prompt + 1, c) for r, c in zip(batch, contexts))
@@ -297,8 +330,26 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
             else:
                 decision = "unavailable"
             draining = False
-        else:
-            batch, operation, generated = data
+        elif kind == DEPART:
+            departed = now
+            if departure.gpu in current.gpu_ids:
+                # Operations already scheduled on the old pipeline become stale.
+                epoch += 1
+                lost = sorted(active.values(), key=lambda r: (r.arrival, r.id))
+                waiting.extendleft(reversed(lost))
+                restarted += len(lost)
+                active.clear()
+                for resource in resources.values():
+                    resource.available_at = min(resource.available_at, now)
+                recovering = True
+                push(now + departure.delay, RECOVER)
+        elif kind == RECOVER:
+            current = departure.allocation
+            ops = compile_operations(current)
+            recovering = False
+            recovered = now
+        elif data[3] == epoch:
+            batch, operation, generated, _ = data
             if operation + 1 < len(ops):
                 schedule(batch, operation + 1, generated, now)
             else:
@@ -306,7 +357,7 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
                 remaining = []
                 for r in batch:
                     if generated == 1:
-                        first_token[r.id] = now
+                        first_token.setdefault(r.id, now)
                     if generated < r.output:
                         remaining.append(r)
                     else:
@@ -319,7 +370,7 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
             drained = now
             push(now + switch.cost, SWITCH_READY)
         # Coalesce same-time arrivals and admit partial batches without a timer.
-        if deployed and not draining and (not events or events[0][:2] > (now, DECIDE_SWITCH)):
+        if deployed and not draining and not recovering and (not events or events[0][:2] > (now, DECIDE_SWITCH)):
             while waiting and len(active) < concurrency:
                 size = min(batch_size, len(waiting))
                 if size > concurrency - len(active):
@@ -347,4 +398,5 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         max(link_util, key=link_util.get, default=None), bool(extrapolated), extrapolated, calls,
     )
     return StreamResult(metrics, completion, admission, first_token,
-                        decision, predicted, switched, drained, drain_penalty)
+                        decision, predicted, switched, drained, drain_penalty,
+                        departed, recovered, restarted)

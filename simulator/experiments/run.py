@@ -11,11 +11,12 @@ from time import perf_counter, process_time
 import numpy as np
 
 from ..allocator import PlacementProblem, Search, dynamic_program, exhaustive_physical, heuristic
+from ..recovery import STRATEGIES, recover
 from ..calibration.clos_profiles import MODEL
 from ..calibration.vidur_profiles import validation_points
 from ..config import Allocation, GPU, ModelConfig
 from ..profiles import ComputeProfile, ProfilePoint
-from ..simulator import SwitchPlan, simulate_stream
+from ..simulator import Departure, SwitchPlan, simulate_stream
 from ..topology import clos
 from ..workloads import sample_requests
 from .scenarios import (
@@ -34,6 +35,10 @@ MODEL_TIMING = "vidur"
 STANDARD_REQUESTS = 32
 ROBUST_REQUESTS = 24
 ROBUST_RATES = {"summarization": 4., "decode": .75}
+DEPARTURE_REQUESTS = 64
+DEPARTURE_FRACTIONS = (.3, .7)
+# Assumed per-GPU weight load rates from host memory, local or remote storage.
+STORAGE_BPS = (100e9, 25e9, 10e9)
 # Historical 10-request stress trace recorded in hybrid_stress_results.jsonl.
 STRESS_ARRIVAL_RATE = .7784613635442468
 
@@ -180,6 +185,56 @@ def robust_rows(pools):
                            **result(problem, choice, runs.get(choice.allocation), cpu))
 
 
+def departure_rows(pools):
+    """One GPU of the initial placement leaves partway through a job."""
+    fabrics = [(f"selection-{load}", selection_fabric(True, load, timing=MODEL_TIMING))
+               for load in (0, .9995)]
+    fabrics += [(f"scattered-{n}", scattered_fabric(n, SEED, timing=MODEL_TIMING)) for n in (12, 16, 24)]
+    for (layout, topology), workload in product(fabrics, WORKLOADS):
+        pairs = pools[workload]
+        problem = PlacementProblem(topology, MODEL, pairs, SLOTS, batch_size=4,
+                                   batch_pairs=grouped_pairs(pairs), fill_aware=True)
+        table = {}
+        build, build_cpu = timed(dynamic_program, problem, timeout=30, table=table)
+        initial = heuristic(problem, budget=BUDGET, physical=True).allocation
+        requests = job_requests(pairs, DEPARTURE_REQUESTS, SEED, ROBUST_RATES[workload])
+        base = simulate(problem, initial, requests)
+        rates = {}
+        for fraction, gpu, storage, strategy in product(DEPARTURE_FRACTIONS, initial.gpu_ids,
+                                                        STORAGE_BPS, STRATEGIES):
+            at = fraction * base.metrics.makespan_seconds
+            # The scheduler knows how many admitted or queued requests are unfinished;
+            # later arrivals are counted too, as if the job size is known.
+            remaining = sum(t > at for t in base.completion.values())
+            found = recover(problem, initial, gpu, strategy, storage_bps=storage, table=table,
+                            remaining=remaining)
+            row = dict(experiment="departure", layout=layout, workload=workload, batch=4,
+                       requests=DEPARTURE_REQUESTS, seed=SEED, candidates=candidates(topology),
+                       initial_gpus=initial.gpu_ids, initial_layers=initial.layer_counts,
+                       baseline_completion_s=base.metrics.makespan_seconds,
+                       baseline_tps=base.metrics.output_tokens_per_second,
+                       table_status=build.status, table_cpu_s=build_cpu, table_size=len(table),
+                       departed=gpu, departed_at=at, fraction=fraction, remaining=remaining,
+                       strategy=strategy, storage_gbps=storage / 1e9,
+                       search_s=found.search_s, reload_s=found.reload_s,
+                       layers_loaded=found.layers_loaded, layers_from_peers=found.layers_from_peers)
+            if found.allocation is None:
+                yield dict(row, feasible=False)
+                continue
+            replacement = found.allocation
+            if replacement not in rates:
+                rates[replacement] = simulate(problem, replacement, requests).metrics.output_tokens_per_second
+            run = simulate(problem, initial, requests,
+                           departure=Departure(at, gpu, replacement, found.delay))
+            yield dict(row, feasible=True, gpus=replacement.gpu_ids, layers=replacement.layer_counts,
+                       gpu_types=[topology.gpu(g).gpu_type for g in replacement.gpu_ids],
+                       replacement_tps=rates[replacement],
+                       completion_s=run.metrics.makespan_seconds,
+                       tps=run.metrics.output_tokens_per_second,
+                       restarted_requests=run.restarted_requests,
+                       recovered_at=run.recovered_at)
+
+
 def optimum_rows(pools):
     for name, load in product(WORKLOADS, (0, .99, .9995)):
         pairs = pools[name]
@@ -304,7 +359,7 @@ def communication_rows(pools, conditions):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("section", choices=("pilot", "network", "network-tail", "robust", "optimum", "job", "profiles",
-                                                    "communication"))
+                                                    "communication", "departure"))
     parser.add_argument("--stress-only", action="store_true", help="run only the severe job replay")
     parser.add_argument("--output", type=Path, default=ROOT / "results")
     args = parser.parse_args()
@@ -325,6 +380,8 @@ def main():
         rows = chain(optimum_rows(pools), contention_rows())
     elif section == "robust":
         rows = robust_rows(pools)
+    elif section == "departure":
+        rows = departure_rows(pools)
     elif section == "communication":
         conditions = set()
         for label in ("network", "network-tail"):
