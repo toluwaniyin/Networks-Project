@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from functools import cache
 from heapq import heapify, heappop, heappush
-from itertools import combinations, islice
+from itertools import combinations, islice, permutations
 from statistics import mean
 from time import perf_counter
 from typing import Iterator
@@ -12,7 +12,7 @@ import numpy as np
 
 from .config import Allocation, ModelConfig, Topology
 from .costs import gpu_memory_bytes
-from .profiles import TokenComputeProfile
+from .profiles import TokenComputeProfile, estimate_batch
 from .workloads import memory_envelope
 
 
@@ -78,7 +78,16 @@ def _neighbor_orders(order: tuple[str, ...], gpu_ids: tuple[str, ...]) -> Iterat
 class PlacementProblem:
     """Mean full-request service on the busiest stage or logical boundary."""
 
-    def __init__(self, topology: Topology, model: ModelConfig, pairs, concurrency: int):
+    def __init__(self, topology: Topology, model: ModelConfig, pairs, concurrency: int,
+                 *, batch_size: int = 1, batch_pairs=None):
+        if batch_size not in (1, 2, 4, 8) or batch_size > concurrency:
+            raise ValueError("Batch size must be 1, 2, 4 or 8 and fit the admission limit")
+        self.batch_size = batch_size
+        batch_pairs = pairs if batch_pairs is None else tuple(batch_pairs)
+        groups = tuple(batch_pairs[i:i + batch_size]
+                       for i in range(0, len(batch_pairs), batch_size))
+        passes = mean(max(g for _, g in group) for group in groups)
+        requests_per_group = mean(map(len, groups))
         self.topology = topology
         self.model = model
         self.capacities = layer_capacities(topology, model, memory_envelope(pairs, concurrency))
@@ -93,18 +102,35 @@ class PlacementProblem:
                 prefill = hw.prefill_profile
                 decode = hw.decode_profile
                 prefill_time = cache(lambda p: prefill.estimate(1, p, 1).seconds)
-                if isinstance(decode, TokenComputeProfile):
+                if batch_size > 1:
+                    @cache
+                    def batch_time(is_decode, contexts):
+                        profile = decode if is_decode else prefill
+                        return estimate_batch(profile, contexts, 1, decode=is_decode).seconds
+
+                    by_profile[key] = mean(
+                        batch_time(False, tuple(p for p, _ in group))
+                        + sum(batch_time(True, tuple(p + i for p, g in group if g > i))
+                              for i in range(1, max(g for _, g in group)))
+                        for group in groups
+                    ) / requests_per_group
+                elif isinstance(decode, TokenComputeProfile):
                     step = decode.estimate(1, 1, 1).seconds
-                    by_profile[key] = mean(prefill_time(p) + (g - 1) * step for p, g in pairs)
+                    by_profile[key] = mean(prefill_time(p) + (g - 1) * step for p, g in batch_pairs)
                 else:
                     step_time = cache(lambda c: decode.estimate(1, c, 1).seconds)
                     by_profile[key] = mean(prefill_time(p) + sum(step_time(p + i) for i in range(1, g))
-                                           for p, g in pairs)
+                                           for p, g in batch_pairs)
             self.compute[gpu] = by_profile[key]
         payload_bits = 8 * model.hidden_dimension * model.bytes_per_activation * mean(
-            p + g - 1 for p, g in pairs
+            p + g - 1 for p, g in batch_pairs
         )
-        passes = mean(g for _, g in pairs)
+        passes /= requests_per_group
+        self.serialization = {
+            (link.source_gpu, link.destination_gpu): payload_bits / link.bandwidth_bits_per_second
+            for link in topology.links
+            if self.capacities[link.source_gpu] and self.capacities[link.destination_gpu]
+        }
         self.links = {
             (link.source_gpu, link.destination_gpu):
             payload_bits / link.bandwidth_bits_per_second + passes * link.latency_seconds
@@ -120,11 +146,20 @@ class PlacementProblem:
                               self.model.num_layers)
         return Allocation(order, layers) if layers is not None else None
 
-    def score(self, allocation):
+    def score(self, allocation, *, physical=False):
         stage = max(self.compute[g] * n for g, n in
                     zip(allocation.gpu_ids, allocation.layer_counts, strict=True))
         order = allocation.gpu_ids
-        return max(stage, max((self.links[p] for p in zip(order, order[1:])), default=0))
+        boundaries = tuple(zip(order, order[1:]))
+        logical = max((self.links[p] for p in boundaries), default=0)
+        if not physical:
+            return max(stage, logical)
+        demand = {}
+        for boundary in boundaries:
+            for edge in self.topology.physical_paths.get(boundary, (boundary,)):
+                demand[edge] = demand.get(edge, 0.) + self.serialization[boundary]
+        return max(stage, logical, max(demand.values(), default=0))
+
 
 
 @dataclass(frozen=True)
@@ -179,7 +214,7 @@ def dynamic_program(problem: PlacementProblem, *, timeout: float = 1) -> Search:
     return Search(best, inspected, "complete" if best else "infeasible", perf_counter() - start)
 
 
-def heuristic(problem: PlacementProblem, *, budget: int = 768) -> Search:
+def heuristic(problem: PlacementProblem, *, budget: int = 768, physical: bool = False) -> Search:
     """Bounded beam across stage counts followed by existing order neighbors."""
     if budget < 1:
         raise ValueError("Budget must be positive")
@@ -202,7 +237,7 @@ def heuristic(problem: PlacementProblem, *, budget: int = 768) -> Search:
         candidate = problem.balanced(order)
         if candidate is None:
             return (1, -sum(problem.capacities[g] for g in order))
-        value = problem.score(candidate)
+        value = problem.score(candidate, physical=physical)
         # Break plateaus by total service then continue exploring longer paths.
         key = (value, sum(problem.compute[g] * n for g, n in zip(order, candidate.layer_counts))
                + sum(problem.links[p] for p in zip(order, order[1:])))
@@ -291,4 +326,27 @@ def baseline(problem: PlacementProblem, strategy: str, *, seed: int = 0) -> Sear
             best, best_key = alloc, key
         if strategy == "random":
             break
+    return Search(best, inspected, "complete" if best else "infeasible", perf_counter() - start)
+
+
+def exhaustive_physical(problem: PlacementProblem) -> Search:
+    """Enumerate small ordered subsets with their optimal layer split.
+
+    Network demand is independent of layer counts, so balancing each order
+    minimizes its score over all feasible positive integer layer assignments.
+    """
+    if len(problem.ids) > 8:
+        raise ValueError("Exhaustive search is restricted to at most eight GPUs")
+    start = perf_counter()
+    best = None
+    best_score = float("inf")
+    inspected = 0
+    for size in range(1, min(len(problem.ids), problem.model.num_layers) + 1):
+        for order in permutations(problem.ids, size):
+            inspected += 1
+            allocation = problem.balanced(order)
+            if allocation is not None:
+                value = problem.score(allocation, physical=True)
+                if value < best_score:
+                    best, best_score = allocation, value
     return Search(best, inspected, "complete" if best else "infeasible", perf_counter() - start)

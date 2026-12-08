@@ -1,0 +1,29 @@
+{
+  "commit": "abae7f63aa857300f5cdc6f5e0d27860cd24721b",
+  "files": {
+    "a100_mlp.csv.gz": {
+      "path": "data/profiling/compute/a100/meta-llama/Llama-2-70b-hf/mlp.csv",
+      "rows": 261,
+      "upstream_sha256": "d690ce601f94ab80586e1d5a6a92ea0d64114dc3e0895bf32b3bee270f3d9b7f",
+      "archive_sha256": "c73e8d5fdaaf3b687b5aec752c3f69d0417b6c0b1363122334e58d6deca1a551"
+    },
+    "a100_attention.csv.gz": {
+      "path": "data/profiling/compute/a100/meta-llama/Llama-2-70b-hf/attention.csv",
+      "rows": 724,
+      "upstream_sha256": "4a6d2f16ab9e0667409f50cd01b0fd88c10757a87ca5de7c69a9a2a05328a600",
+      "archive_sha256": "60ffdcdb61c8c1f4dca9735b1962d575ccb29e2a10256aadb7ca9f119b889059"
+    },
+    "h100_mlp.csv.gz": {
+      "path": "data/profiling/compute/h100/meta-llama/Llama-2-70b-hf/mlp.csv",
+      "rows": 261,
+      "upstream_sha256": "fb3581ade7c02caab8a0f7d1ca1ad06a7b0fbac3d9f32a9ed46ae55d95fd6bb3",
+      "archive_sha256": "80b3dfa40ba1a1c1bd113a0d8a184694272303a79fc5702b227a606c6092be69"
+    },
+    "h100_attention.csv.gz": {
+      "path": "data/profiling/compute/h100/meta-llama/Llama-2-70b-hf/attention.csv",
+      "rows": 724,
+      "upstream_sha256": "7dfe5892da7dbf6ce8363630fff0eb143f4b32efa7cec419d17d22deb771f4c4",
+      "archive_sha256": "81ea55d0c89ac28824d0bdb932580d426634f96f271d502c3f38c232d72bdc84"
+    }
+  }
+}

@@ -34,8 +34,8 @@ def load_pairs(name):
         return [(int(r["prompt"]), int(r["output"])) for r in csv.DictReader(file)]
 
 
-def controlled_fabric(mixed, local_load, remote_load, uplink):
-    devices = tuple(gpu(f"g{i:03}", "A100" if mixed and i == 1 else "H100")
+def controlled_fabric(mixed, local_load, remote_load, uplink, *, timing="baseline"):
+    devices = tuple(gpu(f"g{i:03}", "A100" if mixed and i == 1 else "H100", timing=timing)
                     for i in range(16))
     overrides = {}
     for a, b, load in (("g001", "tor:0", local_load), ("tor:1", "spine:1", remote_load)):
@@ -44,11 +44,11 @@ def controlled_fabric(mixed, local_load, remote_load, uplink):
                 uplink_bps=uplink, overrides=overrides)
 
 
-def scattered_fabric(count, seed):
+def scattered_fabric(count, seed, *, timing="baseline"):
     rng = np.random.default_rng(seed)
     size = 16 * ((count + 7) // 8)
     ids = [f"g{i:03}" for i in range(size)]
-    devices = tuple(gpu(g, "H100" if i % 2 == 0 else "A100") for i, g in enumerate(ids))
+    devices = tuple(gpu(g, "H100" if i % 2 == 0 else "A100", timing=timing) for i, g in enumerate(ids))
     available = frozenset(rng.choice(ids, count, replace=False))
     congestion = {}
     for rack, spine in product(range(size // 8), range(2)):
@@ -102,15 +102,19 @@ def network_experiment(name, pairs, mixed, local_load, remote_load, uplink, rate
     return rows
 
 
-def selection_fabric(mixed, load):
+def selection_fabric(mixed, load, *, timing="baseline", uplink=100e9, layout_seed=None):
     """Vary both rack-0 uplinks while leaving rack 1 to rack 2 clear."""
-    devices = tuple(gpu(f"g{i:03}", SELECTION_GPUS.get(i, "H100") if mixed else "H100")
+    types = SELECTION_GPUS
+    if layout_seed is not None:
+        shuffled = np.random.default_rng(layout_seed).permutation(tuple(types.values()))
+        types = dict(zip(types, shuffled, strict=True))
+    devices = tuple(gpu(f"g{i:03}", types.get(i, "H100") if mixed else "H100", timing=timing)
                     for i in range(24))
     available = frozenset(devices[i].id for i in SELECTION_GPUS)
     overrides = {}
     for spine in ("spine:0", "spine:1"):
         overrides["tor:0", spine] = overrides[spine, "tor:0"] = load
-    return clos(devices, available=available, overrides=overrides)
+    return clos(devices, available=available, overrides=overrides, uplink_bps=uplink)
 
 
 def selection_experiment(name, pairs, mixed, load, rate, n):

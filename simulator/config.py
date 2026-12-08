@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from typing import TYPE_CHECKING
 
-from .profiles import ComputeProfile, TokenComputeProfile
+from .profiles import ComputeProfile, OperatorComputeProfile, TokenComputeProfile
 
 if TYPE_CHECKING:
     from .topology import Edge, PhysicalLink
@@ -22,8 +22,8 @@ class GPU:
     id: str
     gpu_type: str
     memory_capacity_bytes: int
-    prefill_profile: ComputeProfile | TokenComputeProfile
-    decode_profile: ComputeProfile | TokenComputeProfile
+    prefill_profile: ComputeProfile | OperatorComputeProfile | TokenComputeProfile
+    decode_profile: ComputeProfile | OperatorComputeProfile | TokenComputeProfile
     reserved_memory_bytes: int = 0
 
     def __post_init__(self):

@@ -31,9 +31,16 @@ def gpu_profiles(gpu_type: str):
     return tuple(result)
 
 
-def gpu(gpu_id: str, gpu_type: str) -> GPU:
+def gpu(gpu_id: str, gpu_type: str, *, timing: str = "baseline") -> GPU:
     if gpu_type not in CAPACITY_GB:
         raise ValueError("Unknown GPU type")
+    if timing not in {"baseline", "vidur"}:
+        raise ValueError("Unknown timing model")
+    if timing == "vidur" and gpu_type in {"A100", "H100"}:
+        from .vidur_profiles import vidur_profiles
+        profiles = vidur_profiles(gpu_type)
+    else:
+        profiles = gpu_profiles(gpu_type)
     capacity = CAPACITY_GB[gpu_type]
     return GPU(gpu_id, f"{gpu_type}-{capacity}GB", capacity * 1_000_000_000,
-               *gpu_profiles(gpu_type), reserved_memory_bytes=2_000_000_000)
+               *profiles, reserved_memory_bytes=2_000_000_000)

@@ -108,3 +108,60 @@ class TokenComputeProfile:
             raise ValueError("Batch size and context length must be positive integers")
         tokens = batch_size * context_length if self.phase == "prefill" else batch_size
         return self.estimate_tokens(tokens, layers)
+
+
+@dataclass(frozen=True)
+class OperatorComputeProfile:
+    """Compose per-layer dense operators with separately measured attention."""
+
+    phase: str
+    dense: ComputeProfile
+    attention: ComputeProfile
+
+    def __post_init__(self):
+        if self.phase not in {"prefill", "decode"}:
+            raise ValueError("Operator profiles require a prefill or decode phase")
+
+    def estimate(self, batch_size: int, context_length: int, layers: int) -> ComputeEstimate:
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("Batch size must be a positive integer")
+        return self.estimate_batch((context_length,) * batch_size, layers)
+
+    def estimate_batch(self, contexts: tuple[int, ...], layers: int) -> ComputeEstimate:
+        def attention_at(batch, context):
+            low, high = self.attention._contexts[0], self.attention._contexts[-1]
+            measured = self.attention.estimate(batch, min(high, max(low, context)), layers)
+            return ComputeEstimate(measured.seconds, measured.extrapolated or not low <= context <= high)
+
+        if not contexts or any(type(c) is not int or c < 1 for c in contexts):
+            raise ValueError("Batch contexts must be positive integers")
+        batch = len(contexts)
+        if self.phase == "prefill":
+            tokens = sum(contexts)
+            limit = self.dense._contexts[-1]
+            dense = self.dense.estimate(1, min(tokens, limit), layers)
+            if tokens > limit:
+                # Extrapolate at the maximum measured tokens/s instead of
+                # extending the noisy slope between the last two measurements.
+                dense = ComputeEstimate(dense.seconds * (tokens / limit), True)
+            attention = tuple(attention_at(1, length) for length in contexts)
+        else:
+            dense = self.dense.estimate(1, batch, layers)
+            # Simulator length includes the current input. Vidur's cache excludes it.
+            cached = tuple(length - 1 for length in contexts)
+            average = max(1, round(sum(cached) / batch))
+            measured = attention_at(batch, average)
+            attention = (ComputeEstimate(measured.seconds, measured.extrapolated or any(
+                length < self.attention._contexts[0] or length > self.attention._contexts[-1]
+                for length in cached
+            )),)
+        return ComputeEstimate(dense.seconds + sum(a.seconds for a in attention),
+                               dense.extrapolated or any(a.extrapolated for a in attention))
+
+
+def estimate_batch(profile, contexts: tuple[int, ...], layers: int, *, decode: bool) -> ComputeEstimate:
+    if isinstance(profile, OperatorComputeProfile):
+        return profile.estimate_batch(contexts, layers)
+    if isinstance(profile, TokenComputeProfile):
+        return profile.estimate_tokens(len(contexts) if decode else sum(contexts), layers)
+    return profile.estimate(len(contexts), round(sum(contexts) / len(contexts)), layers)

@@ -1,4 +1,4 @@
-"""Event simulation of individual requests and one optional drain-and-switch."""
+"""Event simulation of fixed microbatches and one optional drain-and-switch."""
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -6,12 +6,13 @@ from functools import cache
 from heapq import heappop, heappush
 from itertools import count
 from math import ceil, isfinite
+from random import Random
 from statistics import mean
 from typing import Callable
 
 from .config import Allocation, ModelConfig, Topology
 from .costs import validate_allocation
-from .profiles import TokenComputeProfile
+from .profiles import TokenComputeProfile, estimate_batch
 from .workloads import Request, memory_envelope
 
 
@@ -39,6 +40,8 @@ class PipelineResult:
     compute_bottleneck: str
     communication_bottleneck: tuple[str, str] | None
     used_extrapolated_compute: bool
+    extrapolated_compute_calls: int = 0
+    compute_calls: int = 0
 
 
 @dataclass
@@ -74,6 +77,8 @@ class SwitchPlan:
     expected_output: float
     cost: float
     available: Callable[[float], frozenset[str]] | None = None
+    drain_aware: bool = False
+    output_pool: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,6 +91,7 @@ class StreamResult:
     predicted_savings: float | None
     switch_at: float | None
     drained_at: float | None
+    predicted_drain_penalty: float | None = None
 
 
 def switching_savings(work: float, incumbent_rate: float, candidate_rate: float,
@@ -95,17 +101,23 @@ def switching_savings(work: float, incumbent_rate: float, candidate_rate: float,
 
 def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConfig,
                     requests: tuple[Request, ...], concurrency: int = 8, *,
-                    deploy_at: float = 0, switch: SwitchPlan | None = None) -> StreamResult:
+                    deploy_at: float = 0, switch: SwitchPlan | None = None,
+                    batch_size: int = 1) -> StreamResult:
     """Schedule ready work FIFO. A prefill produces the first output token.
 
     The circuit approximation reserves every directed path edge for the same
     bottleneck-rate serialization interval. Propagation does not occupy edges.
     Reservations are in ready-event order and can cause head-of-line blocking.
+    Admit up to batch_size queued requests whenever that group fits the free
+    sequence slots. Dispatch partial groups immediately when the queue is short.
+    Pack prompts and drop finished sequences at the end of each pipeline pass.
     """
     if not requests or len({r.id for r in requests}) != len(requests):
         raise ValueError("Requests must be nonempty and IDs unique")
     if not isfinite(deploy_at) or deploy_at < 0 or concurrency < 1:
         raise ValueError("Invalid deployment time or concurrency")
+    if batch_size not in (1, 2, 4, 8) or batch_size > concurrency:
+        raise ValueError("Batch size must be 1, 2, 4 or 8 and fit the admission limit")
     if switch:
         positive = (switch.incumbent_rate, switch.candidate_rate, switch.expected_output)
         if (not isfinite(switch.ready_at) or switch.ready_at < deploy_at
@@ -127,8 +139,8 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
     draining = False
     arrived = 0
     decision = "dp_after_completion" if switch else None
-    predicted = switched = drained = None
-    extrapolated = False
+    predicted = switched = drained = drain_penalty = None
+    extrapolated = calls = 0
 
     def push(at, kind, data=None):
         heappush(events, (at, kind, next(order), data))
@@ -146,7 +158,7 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         activation_bits = 8 * model.hidden_dimension * model.bytes_per_activation
         for stage, (gpu_id, layers) in enumerate(zip(placement.gpu_ids, placement.layer_counts)):
             gpu = topology.gpu(gpu_id)
-            fixed_decode = isinstance(gpu.decode_profile, TokenComputeProfile)
+            fixed_decode = batch_size == 1 and isinstance(gpu.decode_profile, TokenComputeProfile)
             decode = gpu.decode_profile.estimate(1, 1, layers) if fixed_decode else None
             operations.append((resources[gpu_id], gpu, layers, decode))
             if stage + 1 < len(placement.gpu_ids):
@@ -160,25 +172,75 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         return tuple(operations)
 
     @cache
-    def estimate(gpu_id, layers, generated, context):
+    def estimate(gpu_id, layers, generated, contexts):
         gpu = topology.gpu(gpu_id)
         profile = gpu.decode_profile if generated else gpu.prefill_profile
-        return profile.estimate(1, context, layers)
+        return estimate_batch(profile, contexts, layers, decode=generated)
 
-    def schedule(r, operation, generated, now):
-        nonlocal extrapolated
+    def schedule(batch, operation, generated, now):
+        nonlocal extrapolated, calls
         if operation % 2:
             links, unit, propagation, occupancy = ops[operation]
-            duration = (unit if generated else unit * r.prompt) + occupancy
-            finish = _reserve_path(links, now, duration) + propagation
+            tokens = len(batch) if generated else sum(r.prompt for r in batch)
+            finish = _reserve_path(links, now, unit * tokens + occupancy) + propagation
         else:
             resource, gpu, layers, decode = ops[operation]
-            cost = decode if generated and decode is not None else estimate(
-                gpu.id, layers, bool(generated), r.prompt + generated
-            )
-            extrapolated |= cost.extrapolated
-            finish = resource.schedule(now, cost.seconds)
-        push(finish, 3, (r, operation, generated))
+            if generated and decode is not None:
+                cost, duration = decode, decode.seconds
+            else:
+                contexts = tuple(r.prompt + generated for r in batch)
+                cost = estimate(gpu.id, layers, bool(generated), contexts)
+                duration = cost.seconds
+            extrapolated += cost.extrapolated
+            calls += 1
+            finish = resource.schedule(now, duration)
+        push(finish, 3, (batch, operation, generated))
+
+    def estimate_drain_penalty(now):
+        forecasts = []
+        for finish, kind, _, data in events:
+            if kind != 3:
+                continue
+            batch, operation, generated = data
+            contexts = tuple(r.prompt + generated for r in batch)
+            # Freeze the observed context and batch size for the forecast.
+            decode_contexts = tuple(max(r.prompt + 1, c) for r, c in zip(batch, contexts))
+            decode_pass = 0.
+            unfinished_pass = finish - now
+            for i, op in enumerate(ops):
+                if i % 2:
+                    _, unit, propagation, occupancy = op
+                    decode_pass += len(batch) * unit + propagation + occupancy
+                    if i > operation:
+                        tokens = len(batch) if generated else sum(r.prompt for r in batch)
+                        unfinished_pass += tokens * unit + propagation + occupancy
+                else:
+                    _, gpu, layers, _ = op
+                    decode_pass += estimate(gpu.id, layers, True, decode_contexts).seconds
+                    if i > operation:
+                        unfinished_pass += estimate(gpu.id, layers, bool(generated), contexts).seconds
+            plausible = tuple(length - generated - 1 for length in switch.output_pool
+                              if length > generated)
+            if not plausible:
+                plausible = (max(0., switch.expected_output - generated - 1),)
+            forecasts.extend((unfinished_pass, decode_pass, plausible) for _ in batch)
+
+        # Integrate the slot capacity that would be free for pending requests
+        # while admission is paused. Occupied slots are still doing useful work.
+        pending = len(requests) - arrived + len(waiting)
+        rng = Random(0)
+        lost = []
+        for _ in range(64):
+            ends = sorted(prefix + step * rng.choice(steps) for prefix, step, steps in forecasts)
+            free = concurrency - len(ends)
+            previous = 0.
+            area = 0.
+            for end in ends:
+                area += (end - previous) * min(free, pending)
+                previous = end
+                free += 1
+            lost.append(area / concurrency)
+        return mean(lost)
 
     def candidate_available(now):
         return all(topology.is_available(gpu) and
@@ -204,7 +266,11 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
                 validate_allocation(switch.allocation, topology, model, envelope)
                 # Admitted requests will finish on the old pipeline.
                 work = sum(r.output for r in waiting) + (len(requests) - arrived) * switch.expected_output
-                predicted = switching_savings(work, switch.incumbent_rate, switch.candidate_rate, switch.cost)
+                if switch.drain_aware:
+                    work = (len(waiting) + len(requests) - arrived) * switch.expected_output
+                drain_penalty = estimate_drain_penalty(now) if switch.drain_aware else 0.
+                predicted = switching_savings(work, switch.incumbent_rate, switch.candidate_rate,
+                                              switch.cost + drain_penalty)
                 draining = predicted > 0
                 decision = "draining" if draining else "not_worthwhile"
         elif kind == 4:
@@ -217,29 +283,37 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
                 decision = "unavailable"
             draining = False
         else:
-            r, operation, generated = data
+            batch, operation, generated = data
             if operation + 1 < len(ops):
-                schedule(r, operation + 1, generated, now)
+                schedule(batch, operation + 1, generated, now)
             else:
                 generated += 1
-                if generated == 1:
-                    first_token[r.id] = now
-                if generated < r.output:
-                    schedule(r, 0, generated, now)
-                else:
-                    completion[r.id] = now
-                    del active[r.id]
+                remaining = []
+                for r in batch:
+                    if generated == 1:
+                        first_token[r.id] = now
+                    if generated < r.output:
+                        remaining.append(r)
+                    else:
+                        completion[r.id] = now
+                        del active[r.id]
+                if remaining:
+                    schedule(tuple(remaining), 0, generated, now)
 
         if draining and not active and drained is None:
             drained = now
             push(now + switch.cost, 4)
-        # Form no batches. Keep same-time arrivals/control ahead of dispatch.
+        # Coalesce same-time arrivals and admit partial batches without a timer.
         if deployed and not draining and (not events or events[0][:2] > (now, 2)):
             while waiting and len(active) < concurrency:
-                r = waiting.popleft()
-                active[r.id] = r
-                admission[r.id] = now
-                schedule(r, 0, 0, now)
+                size = min(batch_size, len(waiting))
+                if size > concurrency - len(active):
+                    break
+                batch = tuple(waiting.popleft() for _ in range(size))
+                for r in batch:
+                    active[r.id] = r
+                    admission[r.id] = now
+                schedule(batch, 0, 0, now)
 
     makespan = max(completion.values())
     latency = sorted(completion[r.id] - r.arrival for r in requests)
@@ -255,7 +329,7 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         mean(first_token[r.id] - r.arrival for r in requests),
         decode / (outputs - len(requests)) if outputs > len(requests) else None,
         gpu_util, link_util, max(gpu_util, key=gpu_util.get),
-        max(link_util, key=link_util.get, default=None), extrapolated,
+        max(link_util, key=link_util.get, default=None), bool(extrapolated), extrapolated, calls,
     )
     return StreamResult(metrics, completion, admission, first_token,
-                        decision, predicted, switched, drained)
+                        decision, predicted, switched, drained, drain_penalty)
