@@ -68,4 +68,4 @@ def clos(gpus: tuple[GPU, ...], *, racks: int = 3, spines: int = 2,
             links.append(NetworkLink(source, destination,
                                      min(physical[edge].residual for edge in path),
                                      sum(physical[edge].latency for edge in path)))
-    return Topology(gpus, tuple(links), available, physical, paths, rack)
+    return Topology(gpus, tuple(links), available, physical, paths)

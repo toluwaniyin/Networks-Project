@@ -1,17 +1,15 @@
-
+"""Configuration objects for the Clos simulator."""
 
 from __future__ import annotations
-"""Configuration objects and loading for a simulator scenario."""
-import json
+
 from dataclasses import dataclass, field
 from math import isfinite
-from pathlib import Path
 from typing import TYPE_CHECKING
+
+from .profiles import ComputeProfile, TokenComputeProfile
 
 if TYPE_CHECKING:
     from .topology import Edge, PhysicalLink
-
-from .profiles import ComputeProfile, ProfilePoint, TokenComputeProfile
 
 
 def _check_integer(name: str, value: int, minimum: int = 1) -> None:
@@ -52,10 +50,6 @@ class NetworkLink:
         if not isfinite(self.latency_seconds) or self.latency_seconds < 0:
             raise ValueError("Link latency must be nonnegative and finite")
 
-    def transfer_seconds(self, payload_bytes: int) -> float:
-        _check_integer("payload_bytes", payload_bytes, 0)
-        return self.latency_seconds + 8 * payload_bytes / self.bandwidth_bits_per_second
-
 
 @dataclass(frozen=True)
 class Topology:
@@ -64,7 +58,6 @@ class Topology:
     available_gpu_ids: frozenset[str] | None = None
     physical_links: dict[Edge, PhysicalLink] = field(default_factory=dict)
     physical_paths: dict[Edge, tuple[Edge, ...]] = field(default_factory=dict)
-    rack_by_gpu: dict[str, int] = field(default_factory=dict)
     _gpus: dict[str, GPU] = field(init=False, repr=False, compare=False)
     _links: dict[tuple[str, str], NetworkLink] = field(init=False, repr=False, compare=False)
 
@@ -93,12 +86,6 @@ class Topology:
     def link(self, source: str, destination: str) -> NetworkLink | None:
         return self._links.get((source, destination))
 
-    def transfer_seconds(self, source: str, destination: str, payload_bytes: int) -> float:
-        link = self.link(source, destination)
-        if link is None:
-            raise ValueError(f"Missing directed link {source} -> {destination}")
-        return link.transfer_seconds(payload_bytes)
-
 
 @dataclass(frozen=True)
 class ModelConfig:
@@ -126,32 +113,6 @@ class ModelConfig:
 
 
 @dataclass(frozen=True)
-class Workload:
-    prompt_length: int
-    generation_length: int
-    microbatch_size: int
-    concurrent_microbatches: int
-    total_requests: int
-    random_seed: int = 0
-
-    def __post_init__(self):
-        for name in (
-            "prompt_length", "generation_length", "microbatch_size",
-            "concurrent_microbatches", "total_requests",
-        ):
-            _check_integer(name, getattr(self, name))
-        _check_integer("random_seed", self.random_seed, 0)
-
-    @property
-    def peak_active_requests(self) -> int:
-        return min(self.total_requests, self.microbatch_size * self.concurrent_microbatches)
-
-    @property
-    def max_context_length(self) -> int:
-        return self.prompt_length + self.generation_length
-
-
-@dataclass(frozen=True)
 class Allocation:
     gpu_ids: tuple[str, ...]
     layer_counts: tuple[int, ...]
@@ -163,22 +124,3 @@ class Allocation:
             raise ValueError("Pipeline GPUs must be unique")
         for count in self.layer_counts:
             _check_integer("assigned layers", count)
-
-
-def load_topology(path: str | Path) -> Topology:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    gpus = []
-    for entry in data["gpus"]:
-        for phase in ("prefill_profile", "decode_profile"):
-            profile = entry[phase]
-            entry[phase] = ComputeProfile(
-                source=profile["source"],
-                points=tuple(ProfilePoint(**point) for point in profile["points"]),
-            )
-        gpus.append(GPU(**entry))
-    return Topology(tuple(gpus), tuple(NetworkLink(**link) for link in data["links"]))
-
-
-def load_workload(path: str | Path) -> tuple[ModelConfig, Workload]:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return ModelConfig(**data["model"]), Workload(**data["workload"])

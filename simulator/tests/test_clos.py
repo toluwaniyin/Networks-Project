@@ -6,9 +6,8 @@ from itertools import combinations, permutations
 import numpy as np
 import pytest
 
-from simulator.config import Allocation, GPU, ModelConfig, Workload
+from simulator.config import Allocation, GPU, ModelConfig
 from simulator.allocator import PlacementProblem, dynamic_program
-from simulator.pipeline import simulate_pipeline
 from simulator.profiles import ComputeProfile, ProfilePoint
 from simulator.simulator import SwitchPlan, simulate_stream, switching_savings
 from simulator.topology import clos
@@ -68,9 +67,6 @@ def test_physical_link_contention():
     duration = contended.metrics.makespan_seconds
     assert contended.metrics.link_utilization[shared] * duration == pytest.approx(16 * 1024 / 10_000)
     assert duration > separate.metrics.makespan_seconds
-    legacy = simulate_pipeline(allocation, t, MODEL, Workload(1, 1, 1, len(requests), len(requests)))
-    assert legacy.makespan_seconds == pytest.approx(duration)
-    assert legacy.link_utilization[shared] == pytest.approx(contended.metrics.link_utilization[shared])
 
 
 def test_arrival_admission_memory_and_autoregression():
@@ -111,14 +107,14 @@ def test_control_plane_decisions_and_drain():
     requests = tuple(Request(i, i * .005, 1, 3) for i in range(6))
     assert switching_savings(100, 10, 20, 4) == pytest.approx(1)
     plan = SwitchPlan(.08, candidate, 10, 20, 3, .13)
-    run = simulate_stream(initial, t, MODEL, requests, 1, deploy_at=.05, switch=plan, timeline=True)
+    run = simulate_stream(initial, t, MODEL, requests, 1, deploy_at=.05, switch=plan)
     assert run.decision == "switched"
     assert run.drained_at == pytest.approx(.17)
     assert run.switch_at == pytest.approx(.30)
     assert run.admission[1] == pytest.approx(.30)
     assert run.completion[5] == pytest.approx(.90)
     assert run.completion.keys() == run.admission.keys() == {r.id for r in requests}
-    assert sum(run.output_by_second.values()) == 18
+    assert run.metrics.output_tokens_per_second * run.metrics.makespan_seconds == pytest.approx(18)
     assert run.metrics.makespan_seconds == pytest.approx(.90)
     for changed, status in (
         (replace(plan, cost=10), "not_worthwhile"),

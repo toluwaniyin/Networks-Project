@@ -11,9 +11,58 @@ from typing import Callable
 
 from .config import Allocation, ModelConfig, Topology
 from .costs import validate_allocation
-from .pipeline import PipelineResult, _Resource, _reserve_path
 from .profiles import TokenComputeProfile
 from .workloads import Request, memory_envelope
+
+
+@dataclass(frozen=True)
+class PipelineResult:
+    """Request-weighted metrics for a complete run.
+
+    Latency and time to first token include admission wait. P95 uses the
+    nearest rank. Time per output token covers the interval after the first
+    token and is undefined for a one-token generation. Utilization is busy
+    time divided by makespan. Each bottleneck is the busiest resource in
+    its category, with ties resolved in pipeline order.
+    """
+
+    allocation: Allocation
+    makespan_seconds: float
+    output_tokens_per_second: float
+    requests_per_second: float
+    mean_request_latency_seconds: float
+    p95_request_latency_seconds: float
+    mean_time_to_first_token_seconds: float
+    mean_time_per_output_token_seconds: float | None
+    gpu_utilization: dict[str, float]
+    link_utilization: dict[tuple[str, str], float]
+    compute_bottleneck: str
+    communication_bottleneck: tuple[str, str] | None
+    used_extrapolated_compute: bool
+
+
+@dataclass
+class _Resource:
+    available_at: float = 0.0
+    busy_seconds: float = 0.0
+
+    def schedule(self, ready_at: float, duration: float) -> float:
+        self.available_at = max(self.available_at, ready_at) + duration
+        self.busy_seconds += duration
+        return self.available_at
+
+
+def _reserve_path(resources: tuple[_Resource, ...], ready: float, duration: float) -> float:
+    """Reserve a common serialization interval on every directed path link."""
+    start = ready
+    for resource in resources:
+        if resource.available_at > start:
+            start = resource.available_at
+    finish = start + duration
+    for resource in resources:
+        resource.available_at = finish
+        resource.busy_seconds += duration
+    return finish
 
 
 @dataclass(frozen=True)
@@ -33,12 +82,10 @@ class StreamResult:
     completion: dict[int, float]
     admission: dict[int, float]
     first_token: dict[int, float]
-    output_by_second: dict[int, int]
     decision: str | None
     predicted_savings: float | None
     switch_at: float | None
     drained_at: float | None
-    final_allocation: Allocation
 
 
 def switching_savings(work: float, incumbent_rate: float, candidate_rate: float,
@@ -48,8 +95,7 @@ def switching_savings(work: float, incumbent_rate: float, candidate_rate: float,
 
 def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConfig,
                     requests: tuple[Request, ...], concurrency: int = 8, *,
-                    deploy_at: float = 0, switch: SwitchPlan | None = None,
-                    timeline: bool = False) -> StreamResult:
+                    deploy_at: float = 0, switch: SwitchPlan | None = None) -> StreamResult:
     """Schedule ready work FIFO. A prefill produces the first output token.
 
     The circuit approximation reserves every directed path edge for the same
@@ -73,7 +119,6 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
     waiting = deque()
     active = {}
     completion, admission, first_token = {}, {}, {}
-    output_by_second = defaultdict(int)
     order = count()
     events = []
     current = allocation
@@ -177,8 +222,6 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
                 schedule(r, operation + 1, generated, now)
             else:
                 generated += 1
-                if timeline:
-                    output_by_second[ceil(now)] += 1
                 if generated == 1:
                     first_token[r.id] = now
                 if generated < r.output:
@@ -214,5 +257,5 @@ def simulate_stream(allocation: Allocation, topology: Topology, model: ModelConf
         gpu_util, link_util, max(gpu_util, key=gpu_util.get),
         max(link_util, key=link_util.get, default=None), extrapolated,
     )
-    return StreamResult(metrics, completion, admission, first_token, dict(output_by_second),
-                        decision, predicted, switched, drained, current)
+    return StreamResult(metrics, completion, admission, first_token,
+                        decision, predicted, switched, drained)

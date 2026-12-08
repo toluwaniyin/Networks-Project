@@ -1,29 +1,8 @@
-"""Compute, activation and memory costs in seconds and bytes."""
+"""Weight and KV-cache memory costs in bytes."""
 from fractions import Fraction
 from math import ceil
 
-from .config import Allocation, GPU, ModelConfig, Topology, Workload
-from .profiles import ComputeEstimate
-
-
-def prefill_compute_time(
-    gpu: GPU, batch_size: int, prompt_length: int, layers: int
-) -> ComputeEstimate:
-    return gpu.prefill_profile.estimate(batch_size, prompt_length, layers)
-
-
-def decode_compute_time(
-    gpu: GPU, batch_size: int, context_length: int, layers: int
-) -> ComputeEstimate:
-    return gpu.decode_profile.estimate(batch_size, context_length, layers)
-
-
-def prefill_activation_bytes(model: ModelConfig, batch_size: int, prompt_length: int) -> int:
-    return decode_activation_bytes(model, batch_size) * prompt_length
-
-
-def decode_activation_bytes(model: ModelConfig, batch_size: int) -> int:
-    return batch_size * model.hidden_dimension * model.bytes_per_activation
+from .config import Allocation, GPU, ModelConfig, Topology
 
 
 def kv_cache_bytes(
@@ -40,16 +19,17 @@ def weight_bytes(model: ModelConfig, layers: int) -> int:
     return ceil(model.total_parameters * bytes_per_weight * layers / model.num_layers)
 
 
-def gpu_memory_bytes(gpu: GPU, model: ModelConfig, workload: Workload, layers: int) -> int:
+def gpu_memory_bytes(gpu: GPU, model: ModelConfig, memory: tuple[int, int], layers: int) -> int:
+    active_requests, context_length = memory
     return (
         weight_bytes(model, layers)
-        + kv_cache_bytes(model, workload.peak_active_requests, workload.max_context_length, layers)
+        + kv_cache_bytes(model, active_requests, context_length, layers)
         + gpu.reserved_memory_bytes
     )
 
 
 def validate_allocation(
-    allocation: Allocation, topology: Topology, model: ModelConfig, workload: Workload
+    allocation: Allocation, topology: Topology, model: ModelConfig, memory: tuple[int, int]
 ) -> None:
     """Raise ValueError if contiguous stage counts cannot form a feasible pipeline."""
     if sum(allocation.layer_counts) != model.num_layers:
@@ -59,7 +39,7 @@ def validate_allocation(
         gpu = topology.gpu(gpu_id)
         if not topology.is_available(gpu_id):
             raise ValueError(f"GPU {gpu_id} is unavailable")
-        required = gpu_memory_bytes(gpu, model, workload, layers)
+        required = gpu_memory_bytes(gpu, model, memory, layers)
         if required > gpu.memory_capacity_bytes:
             raise ValueError(f"GPU {gpu_id} needs {required} bytes, has {gpu.memory_capacity_bytes}")
 

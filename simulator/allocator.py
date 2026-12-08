@@ -2,17 +2,77 @@
 
 from dataclasses import dataclass
 from functools import cache
-from itertools import islice
+from heapq import heapify, heappop, heappush
+from itertools import combinations, islice
 from statistics import mean
 from time import perf_counter
+from typing import Iterator
 
 import numpy as np
 
 from .config import Allocation, ModelConfig, Topology
+from .costs import gpu_memory_bytes
 from .profiles import TokenComputeProfile
 from .workloads import memory_envelope
-from .optimization._placement import layer_capacities, split_layers
-from .optimization.heuristic import _neighbor_orders
+
+
+def layer_capacities(topology: Topology, model: ModelConfig, memory: tuple[int, int]) -> dict[str, int]:
+    capacities = {}
+    for gpu in topology.gpus:
+        if not topology.is_available(gpu.id):
+            capacities[gpu.id] = 0
+            continue
+        low, high = 0, model.num_layers
+        while low < high:
+            middle = (low + high + 1) // 2
+            if gpu_memory_bytes(gpu, model, memory, middle) <= gpu.memory_capacity_bytes:
+                low = middle
+            else:
+                high = middle - 1
+        capacities[gpu.id] = low
+    return capacities
+
+
+def split_layers(
+    capacities: tuple[int, ...], per_layer_seconds: tuple[float, ...], total_layers: int
+) -> tuple[int, ...] | None:
+    """Assign at least one layer per GPU, minimizing maximum stage service."""
+    if not len(capacities) <= total_layers <= sum(capacities) or min(capacities) == 0:
+        return None
+    layers = [1] * len(capacities)
+    available = [
+        (2 * seconds, index)
+        for index, seconds in enumerate(per_layer_seconds)
+        if capacities[index] > 1
+    ]
+    heapify(available)
+    for _ in range(total_layers - len(capacities)):
+        _, index = heappop(available)
+        layers[index] += 1
+        if layers[index] < capacities[index]:
+            heappush(available, ((layers[index] + 1) * per_layer_seconds[index], index))
+    return tuple(layers)
+
+def _neighbor_orders(order: tuple[str, ...], gpu_ids: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+    unused = tuple(gpu for gpu in gpu_ids if gpu not in order)
+    for position in range(len(order) + 1):
+        for gpu in unused:
+            yield (*order[:position], gpu, *order[position:])
+
+    for source, gpu in enumerate(order):
+        shorter = order[:source] + order[source + 1:]
+        if shorter:
+            yield shorter
+        for replacement in unused:
+            yield (*order[:source], replacement, *order[source + 1:])
+        for destination in range(len(order)):
+            if source != destination:
+                yield (*shorter[:destination], gpu, *shorter[destination:])
+
+    for left, right in combinations(range(len(order)), 2):
+        swapped = list(order)
+        swapped[left], swapped[right] = swapped[right], swapped[left]
+        yield tuple(swapped)
 
 
 class PlacementProblem:

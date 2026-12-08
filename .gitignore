@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.mplconfig/
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.synctex.gz
+simulator/results/core_smoke.jsonl

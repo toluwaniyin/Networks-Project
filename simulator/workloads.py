@@ -5,7 +5,7 @@ from math import isfinite
 
 import numpy as np
 
-from .config import Workload, _check_integer
+from .config import _check_integer
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,7 @@ def sample_requests(pairs, count: int, *, seed: int,
                  for i, (t, j) in enumerate(zip(arrivals, indices, strict=True)))
 
 
-def memory_envelope(pairs, concurrency: int) -> Workload:
-    """Conservatively reserve up to concurrency copies of the largest pair."""
-    return Workload(max(p + g for p, g in pairs) - 1, 1, 1, concurrency, concurrency)
+def memory_envelope(pairs, concurrency: int) -> tuple[int, int]:
+    """Return the active-request count and maximum context used for KV reservation."""
+    _check_integer("concurrency", concurrency)
+    return concurrency, max(p + g for p, g in pairs)

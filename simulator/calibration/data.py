@@ -1,22 +1,18 @@
 """Read measured profiles and build simulator resources without GPU dependencies."""
 
 import csv
-import json
 from collections import defaultdict
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from statistics import linear_regression
 from typing import Iterable
 
-from ..config import GPU, NetworkLink, Topology
 from ..profiles import ComputeProfile, ProfilePoint, TokenComputeProfile
 
 GPU_FIELDS = (
     "gpu_type", "model", "precision", "phase", "batch_size", "context_length",
     "aggregate_tokens", "layer_count", "execution_time_seconds", "split", "source",
 )
-NETWORK_FIELDS = ("profile_id", "payload_bytes", "transfer_seconds", "split", "source")
 ProfileKey = tuple[str, str, str, str]
 GPUProfile = ComputeProfile | TokenComputeProfile
 
@@ -28,15 +24,6 @@ class GPUObservation:
     context_length: int | None
     aggregate_tokens: int | None
     layer_count: int
-    seconds: float
-    split: str
-    source: str
-
-
-@dataclass(frozen=True)
-class NetworkObservation:
-    profile_id: str
-    payload_bytes: int
     seconds: float
     split: str
     source: str
@@ -113,59 +100,3 @@ def build_gpu_profiles(observations: Iterable[GPUObservation]) -> dict[ProfileKe
         curve = ComputeProfile("; ".join(sorted(sources)), tuple(points))
         profiles[key] = TokenComputeProfile(key[-1], curve) if aggregate else curve
     return profiles
-
-
-def read_network_observations(path: str | Path) -> list[NetworkObservation]:
-    observations = []
-    for row in _read_rows(path, NETWORK_FIELDS):
-        profile_id = row["profile_id"].strip()
-        payload = int(row["payload_bytes"])
-        seconds = float(row["transfer_seconds"])
-        if not profile_id or payload < 0 or not isfinite(seconds) or seconds <= 0:
-            raise ValueError("Network observations require an ID, nonnegative payload, and positive time")
-        observations.append(NetworkObservation(profile_id, payload, seconds, row["split"], row["source"]))
-    return observations
-
-
-def fit_network_profiles(observations: Iterable[NetworkObservation]) -> dict[str, tuple[float, float]]:
-    """Fit seconds against payload bytes and return (bits/s, fixed seconds)."""
-    groups: dict[str, list[NetworkObservation]] = defaultdict(list)
-    for row in observations:
-        groups[row.profile_id].append(row)
-
-    profiles = {}
-    for name, rows in groups.items():
-        fit = [row for row in rows if row.split == "fit"]
-        sizes = {row.payload_bytes for row in fit}
-        if len(sizes) < 2:
-            raise ValueError(f"{name} requires distinct fit payloads")
-        if any(row.payload_bytes in sizes for row in rows if row.split == "holdout"):
-            raise ValueError(f"Payload appears in both fit and holdout for {name}")
-        slope, intercept = linear_regression(
-            [row.payload_bytes for row in fit], [row.seconds for row in fit]
-        )
-        if slope <= 0 or intercept < 0:
-            raise ValueError(f"{name} has a nonphysical linear fit")
-        profiles[name] = (8 / slope, intercept)
-    return profiles
-
-
-def load_calibrated_topology(path: str | Path) -> Topology:
-    """Resolve named GPU and link profiles relative to a calibrated scenario JSON."""
-    path = Path(path)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    compute = build_gpu_profiles(read_gpu_observations(path.parent / data["gpu_profiles"]))
-    network = fit_network_profiles(read_network_observations(path.parent / data["network_profiles"]))
-    gpus = []
-    for entry in data["gpus"]:
-        key = entry["gpu_type"], data["profile_model"], data["precision"]
-        gpus.append(GPU(
-            id=entry["id"], gpu_type=entry["gpu_type"], memory_capacity_bytes=entry["memory_capacity_bytes"],
-            prefill_profile=compute[(*key, "prefill")], decode_profile=compute[(*key, "decode")],
-            reserved_memory_bytes=entry.get("reserved_memory_bytes", 0),
-        ))
-    links = tuple(
-        NetworkLink(entry["source_gpu"], entry["destination_gpu"], *network[entry["profile_id"]])
-        for entry in data["links"]
-    )
-    return Topology(tuple(gpus), links)
