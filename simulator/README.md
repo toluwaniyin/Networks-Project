@@ -36,3 +36,18 @@ The main sweep leaves 16 GPUs occupied. It varies congestion on both rack 0 ToR�
 The controlled runs use the same request stream at every sweep point. The two-stage alternatives each optimize their order and feasible layer split by simulating all such splits on that stream. Experiments 1–3 reuse the prior capacity pilot's overloaded Poisson rates of 1.347 requests/s for CNN/DailyMail and 0.295 for Azure where applicable. Search wall times exclude building the shared problem and evaluating the chosen allocation. Completion time includes modeled allocation and switching delays.
 
 [Results summary](results_summary.md) · Previous versions are preserved on the `archive/pre-cleanup-65820` branch.
+
+## Supplemental checks
+
+From the directory containing `simulator/`:
+
+```sh
+python -m simulator.experiments.extra_checks
+python -m simulator.experiments.make_heatmap
+```
+
+The supplement writes 32 placement simulations and two surrogate checks to [extra_checks.jsonl](results/extra_checks.jsonl). Completed DP matched the exhaustive surrogate minimum of 0.060 s/request across 39 feasible placements. At 50 Mbit/s, the heuristic screened 145 orders and reached a local minimum over its immediate order neighborhood at 2.439712 s/request, compared with DP's 1.900992 s/request. The best of 43 feasible neighbors tied the heuristic, and budgets up to 6144 returned the same allocation and score.
+
+Both algorithms used all eight GPUs at 0% and 99% congestion in the two additional layouts. At 50 Mbit/s, DP omitted Rack 0 for CNN/DailyMail in both layouts, and the heuristic's throughput was 42.8% lower than DP's in one layout. Both algorithms used all eight GPUs for Azure at every tested congestion level. The layout and request-stream seed vary together. [Detailed results](results_summary.md#supplemental-checks)
+
+The plotting command uses the existing core results to render the [eight-panel paper heatmap](plots/core_selection_heatmap_paper.pdf). The [sixteen-panel heatmap](plots/core_selection_heatmap.pdf) includes the two baselines.
