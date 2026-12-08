@@ -54,6 +54,45 @@ def split_layers(
     return tuple(layers)
 
 
+def split_layers_fill(
+    capacities: tuple[int, ...], per_layer_seconds: tuple[float, ...], total_layers: int,
+    fixed_path_seconds: float, fixed_bottleneck_seconds: float, in_flight: int,
+) -> tuple[int, ...] | None:
+    """Split layers to minimize max(busiest stage, boundary floor, path / in_flight).
+
+    The path term is the whole pipeline's service per request divided by the
+    number of groups that can be in flight. It favors fast GPUs when a pipeline
+    has more stages than groups to fill them, where balancing alone is
+    optimistic. For a stage cap T, the cheapest split with every stage at or
+    below T gives each GPU one layer and fills the fastest GPUs first; trying
+    every distinct T makes the result optimal for this objective.
+    """
+    k = len(capacities)
+    if not k <= total_layers <= sum(capacities) or min(capacities) == 0:
+        return None
+    by_speed = sorted(range(k), key=lambda i: per_layer_seconds[i])
+    thresholds = sorted({n * c for c, cap in zip(per_layer_seconds, capacities)
+                         for n in range(1, cap + 1)})
+    best, best_value = None, float("inf")
+    for threshold in thresholds:
+        limits = [min(cap, int(threshold / c + 1e-9))
+                  for c, cap in zip(per_layer_seconds, capacities)]
+        if min(limits) < 1 or sum(limits) < total_layers:
+            continue
+        layers = [1] * k
+        remaining = total_layers - k
+        for i in by_speed:
+            take = min(limits[i] - 1, remaining)
+            layers[i] += take
+            remaining -= take
+        stage = max(n * c for n, c in zip(layers, per_layer_seconds))
+        path = sum(n * c for n, c in zip(layers, per_layer_seconds)) + fixed_path_seconds
+        value = max(stage, fixed_bottleneck_seconds, path / in_flight)
+        if value < best_value - 1e-12:
+            best, best_value = tuple(layers), value
+    return best
+
+
 def _neighbor_orders(order: tuple[str, ...], gpu_ids: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
     unused = tuple(gpu for gpu in gpu_ids if gpu not in order)
     for position in range(len(order) + 1):
@@ -80,10 +119,14 @@ class PlacementProblem:
     """Precompute per-request service for stage, boundary and physical-link scoring."""
 
     def __init__(self, topology: Topology, model: ModelConfig, pairs, concurrency: int,
-                 *, batch_size: int = 1, batch_pairs=None):
+                 *, batch_size: int = 1, batch_pairs=None, fill_aware: bool = False):
         if batch_size not in (1, 2, 4, 8) or batch_size > concurrency:
             raise ValueError("Batch size must be 1, 2, 4 or 8 and fit the admission limit")
         self.batch_size = batch_size
+        # Optional pipeline-fill term: a request's path service divided by the
+        # number of fixed-size groups the admission limit allows in flight.
+        self.fill_aware = fill_aware
+        self.in_flight = max(1, concurrency // batch_size)
         batch_pairs = pairs if batch_pairs is None else tuple(batch_pairs)
         groups = tuple(batch_pairs[i:i + batch_size]
                        for i in range(0, len(batch_pairs), batch_size))
@@ -139,9 +182,14 @@ class PlacementProblem:
     def balanced(self, order, *, even=False):
         if any(pair not in self.links for pair in zip(order, order[1:])):
             return None
-        layers = split_layers(tuple(self.capacities[g] for g in order),
-                              tuple(1.0 if even else self.compute[g] for g in order),
-                              self.model.num_layers)
+        caps = tuple(self.capacities[g] for g in order)
+        per_layer = tuple(1.0 if even else self.compute[g] for g in order)
+        if self.fill_aware and not even:
+            boundaries = [self.links[p] for p in zip(order, order[1:])]
+            layers = split_layers_fill(caps, per_layer, self.model.num_layers, sum(boundaries),
+                                       max(boundaries, default=0.), self.in_flight)
+        else:
+            layers = split_layers(caps, per_layer, self.model.num_layers)
         return Allocation(order, layers) if layers is not None else None
 
     def score(self, allocation, *, physical=False):
@@ -150,6 +198,11 @@ class PlacementProblem:
         order = allocation.gpu_ids
         boundaries = tuple(zip(order, order[1:]))
         logical = max((self.links[p] for p in boundaries), default=0)
+        if self.fill_aware:
+            path = (sum(self.compute[g] * n for g, n in
+                        zip(allocation.gpu_ids, allocation.layer_counts))
+                    + sum(self.links[p] for p in boundaries))
+            logical = max(logical, path / self.in_flight)
         if not physical:
             return max(stage, logical)
         # A circuit occupies every directed edge at the logical path rate.
