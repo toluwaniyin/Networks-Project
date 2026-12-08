@@ -158,19 +158,26 @@ def job_requests(pairs, count, seed, rate):
     return tuple(replace(r, arrival=max(0., r.arrival - offset)) for r in requests)
 
 
-def robust_rows(pools):
+def robust_rows(pools, *, fill=False):
+    """With ``fill``, run only the pipeline-fill variants on the same layouts and streams."""
     for workload, load, layout_seed in product(WORKLOADS, ROBUST_LOADS, LAYOUT_SEEDS):
         pairs = pools[workload]
         topology = selection_fabric(True, load, timing=MODEL_TIMING, layout_seed=layout_seed)
         problem = PlacementProblem(topology, MODEL, pairs, SLOTS, batch_size=4,
-                                   batch_pairs=grouped_pairs(pairs))
+                                   batch_pairs=grouped_pairs(pairs), fill_aware=fill)
         # Placement depends on the training pool and topology. Cache the actual
         # searches across streams and rerun the simulator for each stream.
-        choices = {
-            "heuristic": timed(heuristic, problem, budget=BUDGET),
-            "dp": timed(dynamic_program, problem, timeout=2),
-            "physical": timed(heuristic, problem, budget=BUDGET, physical=True),
-        }
+        if fill:
+            choices = {
+                "fill_physical": timed(heuristic, problem, budget=BUDGET, physical=True),
+                "fill_dp": timed(dynamic_program, problem, timeout=2),
+            }
+        else:
+            choices = {
+                "heuristic": timed(heuristic, problem, budget=BUDGET),
+                "dp": timed(dynamic_program, problem, timeout=2),
+                "physical": timed(heuristic, problem, budget=BUDGET, physical=True),
+            }
         for stream_seed in STREAM_SEEDS:
             rate = ROBUST_RATES[workload]
             requests = job_requests(pairs, ROBUST_REQUESTS, stream_seed, rate)
@@ -359,7 +366,7 @@ def communication_rows(pools, conditions):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("section", choices=("pilot", "network", "network-tail", "robust", "optimum", "job", "profiles",
-                                                    "communication", "departure"))
+                                                    "communication", "departure", "robust-fill"))
     parser.add_argument("--stress-only", action="store_true", help="run only the severe job replay")
     parser.add_argument("--output", type=Path, default=ROOT / "results")
     args = parser.parse_args()
@@ -380,6 +387,8 @@ def main():
         rows = chain(optimum_rows(pools), contention_rows())
     elif section == "robust":
         rows = robust_rows(pools)
+    elif section == "robust-fill":
+        rows = robust_rows(pools, fill=True)
     elif section == "departure":
         rows = departure_rows(pools)
     elif section == "communication":
