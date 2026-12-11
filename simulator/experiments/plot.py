@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import median
 
 import numpy as np
-from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+from matplotlib.ticker import LogFormatterSciNotation, LogLocator, NullFormatter
 
 from ._reporting import figure_topology, pyplot
 from .scenarios import ROOT
@@ -19,9 +19,9 @@ COLORS = {"heuristic": "#176C80", "dp": "#A05045", "physical": "#5B4996",
           "exhaustive": "#586B40", "hybrid": "#986127", "drain-aware": "#5B4996"}
 
 
-def plain_log_axis(axis, subs=(1,)):
-    axis.set_major_locator(LogLocator(subs=subs))
-    axis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
+def log_axis(axis):
+    axis.set_major_locator(LogLocator(subs=(1, 3)))
+    axis.set_major_formatter(LogFormatterSciNotation(labelOnlyBase=False))
     axis.set_minor_formatter(NullFormatter())
 
 
@@ -47,8 +47,8 @@ def figure_profiles(plt, rows):
                        s=13, alpha=.55, color=color, label=device)
         ax.set(xscale="log", yscale="log", title=title,
                xlabel="Measured time (ms)", ylabel="Predicted time (ms)")
-        plain_log_axis(ax.xaxis, (1, 3))
-        plain_log_axis(ax.yaxis, (1, 3))
+        log_axis(ax.xaxis)
+        log_axis(ax.yaxis)
     axes[0, 0].legend()
     return fig
 
@@ -77,8 +77,7 @@ def figure_network(plt, rows):
                            facecolors="none", edgecolors=COLORS["physical"], s=70, zorder=4,
                            label="Rack 0 not used (physical, B=4)")
             ax.set(xscale="log", title=f"{title} · {'GPU pair' if j == 0 else 'eight GPUs'}",
-                   xlabel="Free bandwidth on congested uplink (Gbit/s)", ylabel="Tokens/s")
-            plain_log_axis(ax.xaxis)
+                   xlabel="Free bandwidth on congested uplink (Gbit/s)", ylabel="Output tokens/s")
             if (i, j) == (0, 0):
                 ax.legend(fontsize=7, handlelength=3.5, loc="upper left")
             elif (i, j) == (1, 1):
@@ -117,7 +116,7 @@ def figure_physical(plt, optimum, robust):
         right.axvline(median(values), ymin=0, ymax=.12 + offset, color=COLORS[algorithm])
     right.axvline(0, color="#87929C", lw=.8)
     right.set(xlabel="Throughput change vs. original heuristic (%)",
-              ylabel="Fraction of runs", title="Eight-GPU layouts")
+              ylabel="Fraction of paired runs", title="Eight-GPU layouts")
     right.legend(fontsize=8)
     return fig
 
@@ -135,7 +134,7 @@ def figure_robust(plt, rows):
                        medianprops={"color": "black"}, flierprops={"markersize": 3}, manage_ticks=False)
             ax.plot([], [], color=color, label=ALGORITHMS[algorithm])
         ax.set(xticks=range(len(loads)), xticklabels=[f"{100 * load:g}%" for load in loads],
-               xlabel="Background load on Rack 0 uplinks", ylabel="Tokens/s", title=title)
+               xlabel="Background load on Rack 0 uplinks", ylabel="Output tokens/s", title=title)
     axes[0].legend(fontsize=8)
     return fig
 
@@ -156,7 +155,7 @@ def figure_jobs(plt, rows):
                         [r["completion_s"] / baseline[r["pool"]] for r in series], style,
                         markersize=4, color=COLORS[algorithm], label=ALGORITHMS[algorithm])
             ax.set(title=f"{title} · {size} requests", xlabel="Available GPUs",
-                   ylabel="Job time vs. heuristic", xticks=sorted(baseline))
+                   ylabel="Completion time / heuristic", xticks=sorted(baseline))
         timing = ("baseline", "vidur")[i]
         stress = {r["algorithm"]: r for r in rows if r["stress"] and r["timing"] == timing}
         base = stress["heuristic"]["completion_s"]
@@ -165,7 +164,7 @@ def figure_jobs(plt, rows):
                color=[COLORS[p] for p in policies])
         ax.axhline(1, color="#87929C", lw=.8)
         ax.set(title=f"50 Mbit/s link · {'Helix' if timing == 'baseline' else 'Vidur'} timings",
-               ylabel="Job time vs. heuristic",
+               ylabel="Completion time / heuristic",
                xticks=range(4), xticklabels=["Heur.", "DP", "Hybrid", "Drain-aware"])
         ax.tick_params(axis="x", labelsize=7)
     axes[0, 0].legend(fontsize=7, handlelength=3.5)
