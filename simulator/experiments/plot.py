@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import median
 
 import numpy as np
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
 from ._reporting import figure_topology, pyplot
 from .scenarios import ROOT
@@ -18,6 +19,12 @@ COLORS = {"heuristic": "#176C80", "dp": "#A05045", "physical": "#5B4996",
           "exhaustive": "#586B40", "hybrid": "#986127", "drain-aware": "#5B4996"}
 
 
+def plain_log_axis(axis, subs=(1,)):
+    axis.set_major_locator(LogLocator(subs=subs))
+    axis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
+    axis.set_minor_formatter(NullFormatter())
+
+
 def read(results, section):
     with (results / f"validity_{section}.jsonl").open() as file:
         return [row for row in map(json.loads, file) if row.get("experiment") != "metadata"]
@@ -27,7 +34,7 @@ def figure_profiles(plt, rows):
     fig, axes = plt.subplots(2, 2, figsize=(8.4, 7.1), layout="constrained")
     panels = [("dense", "context", "Dense operators · token count"),
               ("prefill", "context", "Prefill attention · prompt length"),
-              ("decode", "context", "Decode attention · cached length"),
+              ("decode", "context", "Decode attention · context length"),
               ("decode", "batch", "Decode attention · batch size")]
     for ax, (operator, axis, title) in zip(axes.flat, panels, strict=True):
         selected = [r for r in rows if r["operator"] == operator and r["axis"] == axis]
@@ -40,6 +47,8 @@ def figure_profiles(plt, rows):
                        s=13, alpha=.55, color=color, label=device)
         ax.set(xscale="log", yscale="log", title=title,
                xlabel="Measured time (ms)", ylabel="Predicted time (ms)")
+        plain_log_axis(ax.xaxis, (1, 3))
+        plain_log_axis(ax.yaxis, (1, 3))
     axes[0, 0].legend()
     return fig
 
@@ -66,9 +75,10 @@ def figure_network(plt, rows):
                 marked = [r for r in series if not r["includes_rack0"]]
                 ax.scatter([r["residual_gbps"] for r in marked], [r["tps"] for r in marked],
                            facecolors="none", edgecolors=COLORS["physical"], s=70, zorder=4,
-                           label="Rack 0 excluded, physical B=4")
+                           label="Rack 0 not used (physical, B=4)")
             ax.set(xscale="log", title=f"{title} · {'GPU pair' if j == 0 else 'eight GPUs'}",
-                   xlabel="Affected uplink residual capacity (Gbit/s)", ylabel="Output tokens/s")
+                   xlabel="Free bandwidth on congested uplink (Gbit/s)", ylabel="Tokens/s")
+            plain_log_axis(ax.xaxis)
             if (i, j) == (0, 0):
                 ax.legend(fontsize=7, handlelength=3.5, loc="upper left")
             elif (i, j) == (1, 1):
@@ -89,10 +99,11 @@ def figure_physical(plt, optimum, robust):
                           group["exhaustive"]["physical_objective_s"])
         left.bar(x + (i - 1.5) * .19, ratios, width=.18, color=COLORS[algorithm],
                  label=ALGORITHMS[algorithm])
-    labels = [f"{'CNN' if w == 'summarization' else 'Azure'}\n{load:.2%}"
-              if load is not None else "Shared edge\nfixture" for w, load in groups]
-    left.set(xticks=x, xticklabels=labels, ylabel="Physical objective / exhaustive minimum",
-             title="Small placements")
+    labels = [f"{'CNN' if w == 'summarization' else 'Azure'}\n{100 * load:g}%"
+              if load is not None else "Shared-link\ntest" for w, load in groups]
+    left.tick_params(axis="x", labelsize=8)
+    left.set(xticks=x, xticklabels=labels, ylabel="Link-aware score / best possible",
+             title="Small cases")
     left.legend(fontsize=7)
     keys = ("workload", "congestion", "layout_seed", "stream_seed")
     paired = {}
@@ -105,8 +116,8 @@ def figure_physical(plt, optimum, robust):
                    color=COLORS[algorithm], label=ALGORITHMS[algorithm])
         right.axvline(median(values), ymin=0, ymax=.12 + offset, color=COLORS[algorithm])
     right.axvline(0, color="#87929C", lw=.8)
-    right.set(xlabel="Throughput change vs original heuristic (%)",
-              ylabel="Fraction of paired runs", title="Eight-GPU paired throughput")
+    right.set(xlabel="Throughput change vs. original heuristic (%)",
+              ylabel="Fraction of runs", title="Eight-GPU layouts")
     right.legend(fontsize=8)
     return fig
 
@@ -123,8 +134,8 @@ def figure_robust(plt, rows):
                        patch_artist=True, boxprops={"facecolor": color, "alpha": .55},
                        medianprops={"color": "black"}, flierprops={"markersize": 3}, manage_ticks=False)
             ax.plot([], [], color=color, label=ALGORITHMS[algorithm])
-        ax.set(xticks=range(len(loads)), xticklabels=[f"{load:.2%}" for load in loads],
-               xlabel="Rack 0 uplink background utilization", ylabel="Output tokens/s", title=title)
+        ax.set(xticks=range(len(loads)), xticklabels=[f"{100 * load:g}%" for load in loads],
+               xlabel="Background load on Rack 0 uplinks", ylabel="Tokens/s", title=title)
     axes[0].legend(fontsize=8)
     return fig
 
@@ -145,7 +156,7 @@ def figure_jobs(plt, rows):
                         [r["completion_s"] / baseline[r["pool"]] for r in series], style,
                         markersize=4, color=COLORS[algorithm], label=ALGORITHMS[algorithm])
             ax.set(title=f"{title} · {size} requests", xlabel="Available GPUs",
-                   ylabel="Completion time / heuristic", xticks=sorted(baseline))
+                   ylabel="Job time vs. heuristic", xticks=sorted(baseline))
         timing = ("baseline", "vidur")[i]
         stress = {r["algorithm"]: r for r in rows if r["stress"] and r["timing"] == timing}
         base = stress["heuristic"]["completion_s"]
@@ -153,7 +164,8 @@ def figure_jobs(plt, rows):
         ax.bar(range(4), [stress[p]["completion_s"] / base for p in policies],
                color=[COLORS[p] for p in policies])
         ax.axhline(1, color="#87929C", lw=.8)
-        ax.set(title=f"50 Mbit/s stress · {timing}", ylabel="Completion time / heuristic",
+        ax.set(title=f"50 Mbit/s link · {'Helix' if timing == 'baseline' else 'Vidur'} timings",
+               ylabel="Job time vs. heuristic",
                xticks=range(4), xticklabels=["Heur.", "DP", "Hybrid", "Drain-aware"])
         ax.tick_params(axis="x", labelsize=7)
     axes[0, 0].legend(fontsize=7, handlelength=3.5)
