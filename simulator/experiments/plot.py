@@ -69,8 +69,10 @@ def figure_network(plt, rows):
                            label="Rack 0 excluded, physical B=4")
             ax.set(xscale="log", title=f"{title} · {'GPU pair' if j == 0 else 'eight GPUs'}",
                    xlabel="Affected uplink residual capacity (Gbit/s)", ylabel="Output tokens/s")
-            if i == 0:
-                ax.legend(fontsize=7)
+            if (i, j) == (0, 0):
+                ax.legend(fontsize=7, handlelength=3.5, loc="upper left")
+            elif (i, j) == (1, 1):
+                ax.legend(fontsize=7, handlelength=3.5, loc="upper right")
     return fig
 
 
@@ -154,7 +156,7 @@ def figure_jobs(plt, rows):
         ax.set(title=f"50 Mbit/s stress · {timing}", ylabel="Completion time / heuristic",
                xticks=range(4), xticklabels=["Heur.", "DP", "Hybrid", "Drain-aware"])
         ax.tick_params(axis="x", labelsize=7)
-    axes[0, 0].legend(fontsize=7)
+    axes[0, 0].legend(fontsize=7, handlelength=3.5)
     return fig
 
 
